@@ -5,3 +5,12 @@ gtest_discover_tests(TestVisualFactorRelative)
 add_executable(TestLoopBundle TestLoopBundle.cpp)
 target_link_libraries(TestLoopBundle ark_problem gtest_main)
 gtest_discover_tests(TestLoopBundle)
+
+add_executable(
+  TestInertialFactor
+  TestInertialFactor.cpp
+)
+target_link_libraries(
+  TestInertialFactor ark_problem preintegration gtest_main gmock
+)
+gtest_discover_tests(TestInertialFactor)
