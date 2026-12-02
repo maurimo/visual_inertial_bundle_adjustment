@@ -73,6 +73,15 @@ measures rotation against inertial space, the world turns with the Earth: the ve
 $\Omega \sin\varphi$ (0.184 deg/min in Zurich) enters every inertial factor. It moves the heading rate by about
 -0.02 deg/min; better scores on three of four recordings.
 
+**[Inertial factor: the frame of the calibration correction](preintegration_rotation_frame.md)** (bug fix,
+2026-12-02). The preintegration's calibration Jacobian and covariance are for a rotation perturbation on the left,
+$\exp(J_R d)\,R$; the inertial factor applied the correction on the right, $R\exp(J_R d)$, wrong by up to
+$2\sin(\theta/2)$ of the correction for a rotation $\theta$ between key rigs: small at 0.1 s, as large as the
+correction at 1.6 s. With 1.6 s key rigs a converged pass was not a fixed point of the next one (which integrates
+again), the gyro bias and time offsets crept from pass to pass and the scores never settled. Fixed in the residual,
+its calibration Jacobian (exact at any size of the correction) and the frame of the covariance; with a test recipe
+for code bases derived from this one.
+
 ## Device profiles
 
 The Aria-specific parts (row-time model, half-sample IMU timing, Earth rate at LaMAria's latitude) are set by
