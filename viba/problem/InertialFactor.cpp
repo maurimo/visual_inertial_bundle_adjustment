@@ -6,6 +6,7 @@
  */
 
 #include <viba/common/Enumerate.h>
+#include <viba/problem/InertialFactor.h>
 #include <viba/problem/SingleSessionProblem.h>
 #include <viba/problem/YawDrift.h>
 
@@ -51,9 +52,16 @@ struct InertialFactor {
     calib.boxMinus(preintegrationData_.calibEvalPoint, deltaCalib);
     const Vec9 preintCorrection = preintegrationData_.J * deltaCalib;
 
-    // rotation error
-    const SO3 R_rotCorrection = SO3::exp(-preintCorrection.head<3>());
-    const SO3 corrected_R_ImuNext_ImuPrev = preintegrationData_.rvp.R.inverse() * R_rotCorrection;
+    // rotation error. The rotation rows of the preintegration's Jacobian are for a perturbation on
+    // the LEFT of the preintegrated rotation, R_new = exp(J d) R (combineJacs, integrate and
+    // dRvp_dEndTime in lib/motion/preintegration), so R_new^-1 = exp(-R^-1 J d) R^-1. Applying
+    // J d itself here (as the code did until 2026-12-02) is R_new = R exp(J d): the same size of
+    // correction in the wrong frame, wrong by (I - R^T) J d, which is of the order of the
+    // correction when the body turns by tens of degrees between two key rigs (1.6 s key rigs).
+    // See docs/preintegration_rotation_frame.md.
+    const Vec3 rotCorrection = preintegrationData_.rvp.R.inverse() * preintCorrection.head<3>();
+    const SO3 R_rotCorrection = SO3::exp(-rotCorrection);
+    const SO3 corrected_R_ImuNext_ImuPrev = R_rotCorrection * preintegrationData_.rvp.R.inverse();
     const SO3 R_rotErr = corrected_R_ImuNext_ImuPrev * prev_T_imu_world.so3() * R_earth_ *
         next_T_imu_world.so3().inverse();
     const Vec3 logRotErr = -R_rotErr.log();
@@ -113,9 +121,12 @@ struct InertialFactor {
     }
     // clang-format on
     if (!isNull(calib_Jacobian)) {
+      // exp(-(c + dc)) = exp(-Jl(-c) dc) exp(-c) with c = rotCorrection, dc = R^-1 J dd: R_rotErr
+      // is perturbed on the left by -Jl(-c) R^-1 J dd, and logRotErr = -log(R_rotErr) moves by
+      // Jl^-1(log R_rotErr) Jl(-c) R^-1 J dd (exact for any size of c)
       const Mat33 dLogRotErr_dResidualCorrection =
-          dLogRotErr_dLeftRotError * corrected_R_ImuNext_ImuPrev.Adj() *
-          SO3::leftJacobianInverse(-preintCorrection.head<3>());
+          dLogRotErr_dLeftRotError * SO3::leftJacobian(-rotCorrection) *
+          preintegrationData_.rvp.R.inverse().matrix();
       const int calibErrorSize = calib.estOpts->errorStateSize();
       XR_CHECK_EQ(calib_Jacobian.cols(), calibErrorSize);
 
@@ -472,13 +483,59 @@ struct SecondaryImuInertialFactor {
   InertialFactor inertialFactor_;
 };
 
+Vec9 evaluateInertialFactor(
+    const PreIntegrationData& preintegrationData,
+    const Vec3& earthRateWorld,
+    const ImuCalibParam& calib,
+    const SE3& prev_T_imu_world,
+    const Vec3& prev_vel_world,
+    const SE3& next_T_imu_world,
+    const Vec3& next_vel_world,
+    const GravityData& gravityWorld,
+    Ref<Mat9X> calib_Jacobian,
+    Ref<Mat96> prev_T_imu_world_Jacobian,
+    Ref<Mat93> prev_vel_world_Jacobian,
+    Ref<Mat96> next_T_imu_world_Jacobian,
+    Ref<Mat93> next_vel_world_Jacobian,
+    Ref<Mat92> gravityWorld_Jacobian) {
+  return InertialFactor(preintegrationData, earthRateWorld)(
+      calib,
+      prev_T_imu_world,
+      prev_vel_world,
+      next_T_imu_world,
+      next_vel_world,
+      gravityWorld,
+      calib_Jacobian,
+      prev_T_imu_world_Jacobian,
+      prev_vel_world_Jacobian,
+      next_T_imu_world_Jacobian,
+      next_vel_world_Jacobian,
+      gravityWorld_Jacobian);
+}
+
+Mat99 inertialInformation(const PreIntegrationData& preintegrationData) {
+  // rvpCov is the covariance of (eps, dV, dP) with the rotation noise eps on the LEFT of the
+  // preintegrated rotation, R_measured = exp(eps) R (it is propagated with combineJacs, like the
+  // calibration Jacobian). The factor's rotation error is -log(R_measured^-1 R_estimated) = R^T eps:
+  // the same noise in the frame of the next rig. Until 2026-12-02 rvpCov was used as it is, which
+  // leaves the rotation block (nearly isotropic) but misplaces the rotation-velocity and
+  // rotation-position correlations when R is far from the identity (TestInertialFactor,
+  // ResidualCovariance; docs/preintegration_rotation_frame.md).
+  const Mat33 Rt = preintegrationData.rvp.R.inverse().matrix();
+  Mat99 cov = preintegrationData.rvpCov;
+  cov.topRows<3>() = (Rt * cov.topRows<3>()).eval();
+  cov.leftCols<3>() = (cov.leftCols<3>() * Rt.transpose()).eval();
+  return cov.llt().solve(Mat99::Identity());
+}
+
 void SingleSessionProblem::addInertialFactor(
     int64_t prevRigIndex,
     int64_t nextRigIndex,
     int imuIndex,
     const PreIntegrationData& preintegrationData,
     const SoftLossType& imuErrorLoss) {
-  const Mat99 H = preintegrationData.rvpCov.llt().solve(Mat99::Identity()); // information matrix
+  // information matrix (the same for every variant of the factor below)
+  const Mat99 H = inertialInformation(preintegrationData);
   auto& prevPoseVar = inertialPose(prevRigIndex);
   auto& nextPoseVar = inertialPose(nextRigIndex);
   auto& calibVar = imuCalib(prevRigIndex, imuIndex).var;

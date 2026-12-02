@@ -5,138 +5,49 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// Tests of the inertial factor (viba/problem/InertialFactor.cpp, through evaluateInertialFactor and
+// inertialInformation of InertialFactor.h: the code the optimizer runs, not a copy of it).
+//
+//   Jacobians*: analytic Jacobians against central differences, at and away from the
+//     pre-integration's evaluation point; the calibration Jacobian also far from it (rotation
+//     correction |J d| of 0.25 rad), where only the exact derivative of the corrected rotation
+//     passes.
+//   ReintegrationLongInterval: the frozen pre-integration corrected to first order for a change of
+//     the calibration against the pre-integration recomputed at the changed calibration, on a
+//     1.6 s interval that turns by tens of degrees. The rotation rows of the pre-integration's
+//     calibration Jacobian are for a perturbation on the left of the preintegrated rotation;
+//     applying them on the right (R exp(J d), the code until 2026-12-02) fails here with a
+//     mismatch of the order of the correction itself.
+//   ResidualCovariance: Monte Carlo of the IMU sample noise; the covariance of the factor's error
+//     at the true states against the inverse of the information matrix the factor is weighted
+//     with.
+// See docs/preintegration_rotation_frame.md.
+
 #include <gtest/gtest.h>
 #include <imu_model/ImuCalibParam.h>
 #include <preintegration/CompensateJac.h>
 #include <preintegration/ImuUtils.h>
 #include <preintegration/PreIntegration.h>
 #include <small_thing/Common.h>
-#include <small_thing/Variable.h>
-#include <viba/problem/Types.h>
+#include <viba/problem/InertialFactor.h>
+#include <Eigen/Cholesky>
+#include <algorithm>
+#include <cstdio>
+#include <iostream>
 #include <random>
+#include <string>
 
 using namespace visual_inertial_ba;
-using namespace visual_inertial_ba::preintegration;
-using small_thing::isNull;
+namespace pi = visual_inertial_ba::preintegration;
 using small_thing::NullRef;
 
-using GravityData = small_thing::S2;
-
-// ---------------------------------------------------------------------------
-// Local replica of the InertialFactor residual + Jacobian computation.
-// This must be kept in sync with InertialFactor.cpp.
-// ---------------------------------------------------------------------------
-static Vec9 evaluateInertialFactor(
-    const PreIntegration& preint,
-    const ImuCalibParam& calib,
-    const SE3& prev_T_imu_world,
-    const Vec3& prev_vel_world,
-    const SE3& next_T_imu_world,
-    const Vec3& next_vel_world,
-    const GravityData& gravityWorld,
-    Eigen::Ref<Mat9X> calib_Jacobian,
-    Eigen::Ref<Mat96> prev_T_imu_world_Jacobian,
-    Eigen::Ref<Mat93> prev_vel_world_Jacobian,
-    Eigen::Ref<Mat96> next_T_imu_world_Jacobian,
-    Eigen::Ref<Mat93> next_vel_world_Jacobian,
-    Eigen::Ref<Mat92> gravityWorld_Jacobian) {
-  const int preintErrorSize = calib.jacInd->getErrorStateSize();
-  const double deltaTimeSec = preint.rvp.dtSec;
-
-  // compute correction as consequence of variation in calibration
-  Eigen::Map<VecX> deltaCalib(
-      (double*)alloca(sizeof(double) * preintErrorSize), preintErrorSize);
-  calib.boxMinus(preint.calibEvalPoint, deltaCalib);
-  const Vec9 preintCorrection = preint.J * deltaCalib;
-
-  // rotation error
-  const SO3 R_rotCorrection = SO3::exp(-preintCorrection.head<3>());
-  const SO3 corrected_R_ImuNext_ImuPrev =
-      preint.rvp.R.inverse() * R_rotCorrection;
-  const SO3 R_rotErr = corrected_R_ImuNext_ImuPrev * prev_T_imu_world.so3() *
-      next_T_imu_world.so3().inverse();
-  const Vec3 logRotErr = -R_rotErr.log();
-
-  // velocity error
-  const Vec3 deltaVelocity_world_est =
-      next_vel_world - prev_vel_world - gravityWorld.vec * deltaTimeSec;
-  const Vec3 deltaVelocity_prevImu_est =
-      prev_T_imu_world.so3() * deltaVelocity_world_est;
-  const Vec3 velErr = preint.rvp.dV - deltaVelocity_prevImu_est +
-      preintCorrection.segment<3>(3);
-
-  // position error
-  const SO3 R_prevImu_nextImu =
-      prev_T_imu_world.so3() * next_T_imu_world.so3().inverse();
-  const Vec3 deltaPosition_prevImu_est = prev_T_imu_world.translation() -
-      R_prevImu_nextImu * next_T_imu_world.translation() -
-      prev_T_imu_world.so3() *
-          (prev_vel_world * deltaTimeSec +
-           gravityWorld.vec * (0.5 * deltaTimeSec * deltaTimeSec));
-  const Vec3 posErr = preint.rvp.dP - deltaPosition_prevImu_est +
-      preintCorrection.segment<3>(6);
-
-  const Mat33 dLogRotErr_dLeftRotError = SO3::leftJacobianInverse(-logRotErr);
-
-  // clang-format off
-  if (!isNull(prev_T_imu_world_Jacobian)) {
-    prev_T_imu_world_Jacobian <<
-        Mat33::Zero(),      -dLogRotErr_dLeftRotError * corrected_R_ImuNext_ImuPrev.Adj(),
-        Mat33::Zero(),      -SO3::hat(-deltaVelocity_prevImu_est),
-        -Mat33::Identity(), -SO3::hat(-deltaPosition_prevImu_est);
-  }
-  if (!isNull(prev_vel_world_Jacobian)) {
-    const Mat33 dPrevImuPt_dWorldPt = prev_T_imu_world.so3().matrix();
-    prev_vel_world_Jacobian <<
-        Mat33::Zero(),
-        dPrevImuPt_dWorldPt,
-        dPrevImuPt_dWorldPt * deltaTimeSec;
-  }
-  if (!isNull(next_T_imu_world_Jacobian)) {
-    next_T_imu_world_Jacobian <<
-        Mat33::Zero(), dLogRotErr_dLeftRotError * R_rotErr.Adj(),
-        Mat36::Zero(),
-        R_prevImu_nextImu.matrix(), Mat33::Zero();
-  }
-  if (!isNull(next_vel_world_Jacobian)) {
-    next_vel_world_Jacobian <<
-        Mat33::Zero(),
-        -prev_T_imu_world.so3().matrix(),
-        Mat33::Zero();
-  }
-  if (!isNull(gravityWorld_Jacobian)) {
-    Mat32 dVel_dG = deltaTimeSec * prev_T_imu_world.so3().matrix() *
-        small_thing::S2::ortho(gravityWorld.vec).transpose();
-    gravityWorld_Jacobian <<
-        Mat32::Zero(),
-        dVel_dG,
-        dVel_dG * (0.5 * deltaTimeSec);
-  }
-  // clang-format on
-  if (!isNull(calib_Jacobian)) {
-    const Mat33 dLogRotErr_dResidualCorrection = dLogRotErr_dLeftRotError *
-        corrected_R_ImuNext_ImuPrev.Adj() *
-        SO3::leftJacobianInverse(-preintCorrection.head<3>());
-    const int calibErrorSize = calib.estOpts->errorStateSize();
-    assert(calib_Jacobian.cols() == calibErrorSize);
-
-    const auto& calibJac = preint.J;
-    assert(calibErrorSize == calibJac.cols());
-
-    calib_Jacobian << dLogRotErr_dResidualCorrection * calibJac.topRows<3>(),
-        calibJac.bottomRows<6>();
-  }
-
-  Vec9 rotVelPosError;
-  rotVelPosError << logRotErr, velErr, posErr;
-  return rotVelPosError;
-}
+namespace {
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 template <typename T>
-static T randVec(std::mt19937& g) {
+T randVec(std::mt19937& g) {
   T retv;
   for (int i = 0; i < retv.size(); i++) {
     retv.data()[i] = std::normal_distribution<>(0, 1)(g);
@@ -144,7 +55,7 @@ static T randVec(std::mt19937& g) {
   return retv;
 }
 
-static VecX randVecX(int size, std::mt19937& g) {
+VecX randVecX(int size, std::mt19937& g) {
   VecX retv(size);
   for (int i = 0; i < retv.size(); i++) {
     retv.data()[i] = std::normal_distribution<>(0, 1)(g);
@@ -152,12 +63,13 @@ static VecX randVecX(int size, std::mt19937& g) {
   return retv;
 }
 
-static std::vector<ImuMeasurement>
-genImuMeasurements(std::mt19937& g, int64_t timeStartUs, int64_t timeEndUs) {
-  std::vector<ImuMeasurement> retv;
+// white-noise IMU signal, 1 kHz (short intervals: the rotation stays small)
+std::vector<pi::ImuMeasurement>
+genRandomImuMeasurements(std::mt19937& g, int64_t timeStartUs, int64_t timeEndUs) {
+  std::vector<pi::ImuMeasurement> retv;
   const int64_t kTimeDeltaUs = 1000;
   for (int64_t t = timeStartUs; t < timeEndUs; t += kTimeDeltaUs) {
-    retv.push_back(newImuMeasurement(
+    retv.push_back(pi::newImuMeasurement(
         randVec<Vec3>(g) / std::sqrt(3.0) * 9.81 * 2,
         randVec<Vec3>(g) / std::sqrt(3.0) * M_PI,
         t * 1000));
@@ -165,16 +77,42 @@ genImuMeasurements(std::mt19937& g, int64_t timeStartUs, int64_t timeEndUs) {
   return retv;
 }
 
-template <typename M>
-static void capNorm(M& m, double maxNorm) {
-  if (m.norm() > maxNorm) {
-    m *= maxNorm / m.norm();
+// smooth IMU signal, 1 kHz, on [0, 2.4 s]: about 0.8 rad/s of rotation (the 1.6 s interval below
+// turns by 63 degrees) and a specific force of about 9-10 m/s^2 with a few m/s^2 of variation
+std::vector<pi::ImuMeasurement> genSmoothImuMeasurements() {
+  std::vector<pi::ImuMeasurement> retv;
+  for (int64_t tUs = 0; tUs <= 2'400'000; tUs += 1000) {
+    const double t = tUs * 1e-6;
+    const Vec3 gyro(
+        0.5 + 0.3 * std::sin(3.0 * t), -0.6 * std::cos(2.0 * t), 0.5 * std::sin(1.1 * t + 0.3));
+    const Vec3 accel(
+        1.5 * std::sin(2.5 * t), 9.0 + 1.0 * std::cos(1.7 * t), 2.0 * std::sin(1.3 * t + 1.0));
+    retv.push_back(pi::newImuMeasurement(accel, gyro, tUs * 1000));
   }
+  return retv;
 }
 
-/// Derive next state from preintegration so that the residual is exactly zero.
-static std::pair<SE3, Vec3> deriveNextState(
-    const PreIntegration& preint,
+// The long interval: 1.6 s. With the factory time offsets (gyro 4.112 ms, accel 2.756 ms) and
+// samples on whole milliseconds, its ends fall 0.5 ms (gyro) and 0.14 ms (accel) after a sample,
+// so that time offsets moved by up to 0.2 ms do not cross a sample (the pre-integration is then
+// linear in them, and its Jacobian exact)
+constexpr int64_t kLongStartUs = 300'388;
+constexpr int64_t kLongEndUs = kLongStartUs + 1'600'000;
+
+ImuCalibParam makeCalib(
+    const ImuMeasurementModelParameters& params,
+    const ImuCalibrationOptions& estOpts,
+    const ImuCalibrationJacobianIndices& jacInd) {
+  ImuCalibParam calib;
+  calib.modelParams = params;
+  calib.estOpts = &estOpts;
+  calib.jacInd = &jacInd;
+  return calib;
+}
+
+// next state such that the error is exactly zero (no Earth rate)
+std::pair<SE3, Vec3> deriveNextState(
+    const PreIntegrationData& preint,
     const SE3& prev_T_imu_world,
     const Vec3& prev_vel_world,
     const Vec3& gravity_world) {
@@ -190,272 +128,234 @@ static std::pair<SE3, Vec3> deriveNextState(
 
   // R_preint * t_next = t_prev - R_prev*(v_prev*dt + g*dt^2/2) - d_p
   const Vec3 rhs = prev_T_imu_world.translation() -
-      R_prev * (prev_vel_world * dt + gravity_world * (0.5 * dt * dt)) -
-      preint.rvp.dP;
+      R_prev * (prev_vel_world * dt + gravity_world * (0.5 * dt * dt)) - preint.rvp.dP;
   const Vec3 t_next = preint.rvp.R.inverse() * rhs;
 
   return {SE3(R_next, t_next), next_vel_world};
 }
 
-/// Evaluate factor with no Jacobians.
-static Vec9 evalResidualOnly(
-    const PreIntegration& preint,
+struct States {
+  SE3 prevT;
+  Vec3 prevVel;
+  SE3 nextT;
+  Vec3 nextVel;
+  GravityData gravity;
+};
+
+// random previous state and gravity, next state from the pre-integration, optionally moved away
+States makeStates(std::mt19937& g, const PreIntegrationData& preint, bool perturbNextState) {
+  States s;
+  s.prevT = SE3(SO3::exp(randVec<Vec3>(g)), randVec<Vec3>(g) * 2.0);
+  s.prevVel = randVec<Vec3>(g);
+  const Vec3 gravityVec = randVec<Vec3>(g).normalized() * 9.81;
+  s.gravity = GravityData{.radius = gravityVec.norm(), .vec = gravityVec};
+  std::tie(s.nextT, s.nextVel) = deriveNextState(preint, s.prevT, s.prevVel, gravityVec);
+  if (perturbNextState) {
+    Vec6 se3Pert;
+    se3Pert << randVec<Vec3>(g).normalized() * 0.03, randVec<Vec3>(g).normalized() * 0.087;
+    s.nextT = SE3::exp(se3Pert) * s.nextT; // Sophus convention: [trans, rot]
+    s.nextVel += randVec<Vec3>(g).normalized() * 0.03;
+  }
+  return s;
+}
+
+Vec9 residual(
+    const PreIntegrationData& preint,
     const ImuCalibParam& calib,
-    const SE3& prev_T,
-    const Vec3& prev_vel,
-    const SE3& next_T,
-    const Vec3& next_vel,
-    const GravityData& grav) {
+    const States& s,
+    const Vec3& earthRate = Vec3::Zero()) {
   return evaluateInertialFactor(
-      preint, calib, prev_T, prev_vel, next_T, next_vel, grav,
-      NullRef(), NullRef(), NullRef(), NullRef(), NullRef(), NullRef());
+      preint,
+      earthRate,
+      calib,
+      s.prevT,
+      s.prevVel,
+      s.nextT,
+      s.nextVel,
+      s.gravity,
+      NullRef(),
+      NullRef(),
+      NullRef(),
+      NullRef(),
+      NullRef(),
+      NullRef());
+}
+
+struct CalibGroup {
+  std::string name;
+  int idx; // first tangent index (-1: not estimated)
+  int n;
+  double step; // perturbation of ReintegrationLongInterval
+};
+
+std::vector<CalibGroup> calibGroups(const ImuCalibrationJacobianIndices& j) {
+  return {
+      {"gyro_bias", j.gyroBiasIdx(), 3, 2e-3}, // rad/s
+      {"accel_bias", j.accelBiasIdx(), 3, 2e-2}, // m/s^2
+      {"gyro_scale", j.gyroScaleIdx(), 3, 1e-3}, // (tangent: the inverse scale)
+      {"accel_scale", j.accelScaleIdx(), 3, 1e-3},
+      {"gyro_nonorth", j.gyroNonorthIdx(), 6, 1e-3},
+      {"accel_nonorth", j.accelNonorthIdx(), 3, 1e-3},
+      {"ref_time_offset", j.referenceImuTimeOffsetIdx(), 1, 2e-4}, // s
+      {"gyro_accel_time_offset", j.gyroAccelTimeOffsetIdx(), 1, 2e-4}, // s
+  };
 }
 
 // ---------------------------------------------------------------------------
-// TEST: Jacobians
+// Analytic Jacobians against central differences
 // ---------------------------------------------------------------------------
-static void runJacobianTest(bool perturbNextState) {
-  const char* label = perturbNextState ? "nonzero-residual" : "zero-residual";
-  std::mt19937 g(42);
+struct JacobianErrors {
+  double prevPose = 0, prevVel = 0, nextPose = 0, nextVel = 0, gravity = 0, calib = 0;
+};
 
+// largest |numeric - analytic| / max(1, |numeric column|) over the columns of every block
+JacobianErrors checkJacobians(
+    const PreIntegrationData& preint,
+    const ImuCalibParam& calib,
+    const States& s,
+    const Vec3& earthRate,
+    double eps) {
+  const int nT = calib.estOpts->errorStateSize();
+  Mat9X calibJac(9, nT);
+  Mat96 prevPoseJac, nextPoseJac;
+  Mat93 prevVelJac, nextVelJac;
+  Mat92 gravityJac;
+  evaluateInertialFactor(
+      preint,
+      earthRate,
+      calib,
+      s.prevT,
+      s.prevVel,
+      s.nextT,
+      s.nextVel,
+      s.gravity,
+      calibJac,
+      prevPoseJac,
+      prevVelJac,
+      nextPoseJac,
+      nextVelJac,
+      gravityJac);
+
+  JacobianErrors e;
+  auto colErr = [](const Vec9& num, const Vec9& anl) {
+    return (num - anl).norm() / std::max(num.norm(), 1.0);
+  };
+  auto diff = [&](const auto& plus, const auto& minus) {
+    return Vec9(
+        (residual(preint, calib, plus, earthRate) - residual(preint, calib, minus, earthRate)) /
+        (2.0 * eps));
+  };
+  for (int i = 0; i < 6; i++) {
+    Vec6 d = Vec6::Zero();
+    d[i] = eps;
+    States p = s, m = s;
+    p.prevT = SE3::exp(d) * s.prevT;
+    m.prevT = SE3::exp(-d) * s.prevT;
+    e.prevPose = std::max(e.prevPose, colErr(diff(p, m), prevPoseJac.col(i)));
+    p = s;
+    m = s;
+    p.nextT = SE3::exp(d) * s.nextT;
+    m.nextT = SE3::exp(-d) * s.nextT;
+    e.nextPose = std::max(e.nextPose, colErr(diff(p, m), nextPoseJac.col(i)));
+  }
+  for (int i = 0; i < 3; i++) {
+    States p = s, m = s;
+    p.prevVel[i] += eps;
+    m.prevVel[i] -= eps;
+    e.prevVel = std::max(e.prevVel, colErr(diff(p, m), prevVelJac.col(i)));
+    p = s;
+    m = s;
+    p.nextVel[i] += eps;
+    m.nextVel[i] -= eps;
+    e.nextVel = std::max(e.nextVel, colErr(diff(p, m), nextVelJac.col(i)));
+  }
+  const auto ortho = small_thing::S2::ortho(s.gravity.vec); // 2x3
+  for (int i = 0; i < 2; i++) {
+    States p = s, m = s;
+    p.gravity.vec = s.gravity.vec + ortho.row(i).transpose() * eps;
+    m.gravity.vec = s.gravity.vec - ortho.row(i).transpose() * eps;
+    e.gravity = std::max(e.gravity, colErr(diff(p, m), gravityJac.col(i)));
+  }
+  for (int i = 0; i < nT; i++) {
+    VecX d = VecX::Zero(nT);
+    ImuCalibParam cp = calib, cm = calib;
+    d[i] = eps;
+    cp.boxPlus(d);
+    d[i] = -eps;
+    cm.boxPlus(d);
+    const Vec9 num =
+        (residual(preint, cp, s, earthRate) - residual(preint, cm, s, earthRate)) / (2.0 * eps);
+    e.calib = std::max(e.calib, colErr(num, calibJac.col(i)));
+  }
+  return e;
+}
+
+void printJacobianErrors(const char* label, const JacobianErrors& e) {
+  std::printf(
+      "  %-34s prev_pose %.2e prev_vel %.2e next_pose %.2e next_vel %.2e gravity %.2e calib %.2e\n",
+      label,
+      e.prevPose,
+      e.prevVel,
+      e.nextPose,
+      e.nextVel,
+      e.gravity,
+      e.calib);
+}
+
+void expectJacobians(const JacobianErrors& e, double tol) {
+  EXPECT_LT(e.prevPose, tol);
+  EXPECT_LT(e.prevVel, tol);
+  EXPECT_LT(e.nextPose, tol);
+  EXPECT_LT(e.nextVel, tol);
+  EXPECT_LT(e.gravity, tol);
+  EXPECT_LT(e.calib, tol);
+}
+
+// short random intervals (0.3 s, white-noise signal), calibration at the evaluation point (zero
+// correction) or moved from it by 0.05 per tangent component
+void runJacobianTest(bool perturbNextState) {
+  std::mt19937 g(42);
   ImuCalibrationOptions estOpts(true); // all options
   ImuCalibrationJacobianIndices jacInd(estOpts);
-  ImuNoiseModelParameters noiseModel;
-  const int eStateSize = estOpts.errorStateSize();
+  pi::ImuNoiseModelParameters noiseModel;
+  const int nT = estOpts.errorStateSize();
+  const Vec3 earthRate(0.0, 3.2e-5, 5.4e-5);
 
-  double maxErrPrevPose = 0, maxErrPrevVel = 0;
-  double maxErrNextPose = 0, maxErrNextVel = 0;
-  double maxErrGravity = 0;
-  double maxErrCalib = 0, maxErrCalibTime = 0;
-
-  const int64_t timeStartUs = 850'000;
-  const int64_t timeEndUs = 1'150'000;
-
+  JacobianErrors worst;
   for (int trial = 0; trial < 50; trial++) {
-    ImuMeasurementModelParameters imuParams = factoryImuParams();
+    ImuMeasurementModelParameters imuParams = pi::factoryImuParams();
     if (trial > 2) {
-      boxPlus(imuParams, jacInd, randVecX(eStateSize, g) * 0.05);
+      pi::boxPlus(imuParams, jacInd, randVecX(nT, g) * 0.05);
     }
     if (trial % 2 == 1) {
       imuParams.dtReferenceAccelSec = imuParams.dtReferenceGyroSec;
     }
-
-    auto meas = genImuMeasurements(g, 0, 2'000'000);
-    auto preint = computePreIntegration(
-        jacInd, meas, imuParams, noiseModel, timeStartUs, timeEndUs);
-
-    // Random previous state
-    const SO3 prevRot = SO3::exp(randVec<Vec3>(g));
-    const Vec3 prevTrans = randVec<Vec3>(g) * 2.0;
-    const SE3 prevT(prevRot, prevTrans);
-    const Vec3 prevVel = randVec<Vec3>(g);
-
-    // Random gravity
-    Vec3 gDir = randVec<Vec3>(g);
-    capNorm(gDir, 1.0);
-    const Vec3 gravityVec = gDir.normalized() * 9.81;
-    const GravityData gravity{.radius = gravityVec.norm(), .vec = gravityVec};
-
-    // Derive next state
-    auto [nextT, nextVel] =
-        deriveNextState(preint, prevT, prevVel, gravityVec);
-
-    if (perturbNextState) {
-      Vec3 rotPert = randVec<Vec3>(g).normalized() * 0.087;
-      Vec3 transPert = randVec<Vec3>(g).normalized() * 0.03;
-      Vec6 se3Pert;
-      se3Pert << transPert, rotPert; // Sophus convention: [trans, rot]
-      nextT = SE3::exp(se3Pert) * nextT;
-      nextVel += randVec<Vec3>(g).normalized() * 0.03;
+    const auto meas = genRandomImuMeasurements(g, 0, 2'000'000);
+    const auto preint =
+        pi::computePreIntegration(jacInd, meas, imuParams, noiseModel, 850'000, 1'150'000);
+    const States s = makeStates(g, preint, perturbNextState);
+    ImuCalibParam calib = makeCalib(imuParams, estOpts, jacInd);
+    if (trial % 3 == 2) { // away from the evaluation point
+      calib.boxPlus(randVecX(nT, g) * 1e-3);
     }
-
-    // Evaluate with analytic Jacobians
-    ImuCalibParam calib;
-    calib.modelParams = imuParams;
-    calib.estOpts = &estOpts;
-    calib.jacInd = &jacInd;
-
-    Mat9X calibJac(9, eStateSize);
-    Mat96 prevPoseJac, nextPoseJac;
-    Mat93 prevVelJac, nextVelJac;
-    Mat92 gravityJac;
-
-    Vec9 residual = evaluateInertialFactor(
-        preint, calib, prevT, prevVel, nextT, nextVel, gravity,
-        calibJac, prevPoseJac, prevVelJac, nextPoseJac, nextVelJac,
-        gravityJac);
-
-    if (!perturbNextState) {
-      EXPECT_LT(residual.norm(), 1e-6)
-          << "Trial " << trial << ": residual too large";
+    if (!perturbNextState && trial % 3 != 2) {
+      EXPECT_LT(residual(preint, calib, s).norm(), 1e-6) << "trial " << trial;
     }
-
-    const double eps = 1e-7;
-
-    // --- Numerical Jacobian: prev_pose (SE3, 6 columns) ---
-    for (int i = 0; i < 6; i++) {
-      Vec6 delta = Vec6::Zero();
-      delta[i] = eps;
-      SE3 tPlus = SE3::exp(delta) * prevT;
-      delta[i] = -eps;
-      SE3 tMinus = SE3::exp(delta) * prevT;
-
-      Vec9 rPlus = evalResidualOnly(
-          preint, calib, tPlus, prevVel, nextT, nextVel, gravity);
-      Vec9 rMinus = evalResidualOnly(
-          preint, calib, tMinus, prevVel, nextT, nextVel, gravity);
-
-      Vec9 numCol = (rPlus - rMinus) / (2.0 * eps);
-      Vec9 anlCol = prevPoseJac.col(i);
-      double err =
-          (numCol - anlCol).norm() / std::max(numCol.norm(), 1.0);
-      maxErrPrevPose = std::max(maxErrPrevPose, err);
-    }
-
-    // --- Numerical Jacobian: prev_vel ---
-    for (int i = 0; i < 3; i++) {
-      Vec3 vPlus = prevVel, vMinus = prevVel;
-      vPlus[i] += eps;
-      vMinus[i] -= eps;
-
-      Vec9 rPlus = evalResidualOnly(
-          preint, calib, prevT, vPlus, nextT, nextVel, gravity);
-      Vec9 rMinus = evalResidualOnly(
-          preint, calib, prevT, vMinus, nextT, nextVel, gravity);
-
-      Vec9 numCol = (rPlus - rMinus) / (2.0 * eps);
-      Vec9 anlCol = prevVelJac.col(i);
-      double err =
-          (numCol - anlCol).norm() / std::max(numCol.norm(), 1.0);
-      maxErrPrevVel = std::max(maxErrPrevVel, err);
-    }
-
-    // --- Numerical Jacobian: next_pose ---
-    for (int i = 0; i < 6; i++) {
-      Vec6 delta = Vec6::Zero();
-      delta[i] = eps;
-      SE3 tPlus = SE3::exp(delta) * nextT;
-      delta[i] = -eps;
-      SE3 tMinus = SE3::exp(delta) * nextT;
-
-      Vec9 rPlus = evalResidualOnly(
-          preint, calib, prevT, prevVel, tPlus, nextVel, gravity);
-      Vec9 rMinus = evalResidualOnly(
-          preint, calib, prevT, prevVel, tMinus, nextVel, gravity);
-
-      Vec9 numCol = (rPlus - rMinus) / (2.0 * eps);
-      Vec9 anlCol = nextPoseJac.col(i);
-      double err =
-          (numCol - anlCol).norm() / std::max(numCol.norm(), 1.0);
-      maxErrNextPose = std::max(maxErrNextPose, err);
-    }
-
-    // --- Numerical Jacobian: next_vel ---
-    for (int i = 0; i < 3; i++) {
-      Vec3 vPlus = nextVel, vMinus = nextVel;
-      vPlus[i] += eps;
-      vMinus[i] -= eps;
-
-      Vec9 rPlus = evalResidualOnly(
-          preint, calib, prevT, prevVel, nextT, vPlus, gravity);
-      Vec9 rMinus = evalResidualOnly(
-          preint, calib, prevT, prevVel, nextT, vMinus, gravity);
-
-      Vec9 numCol = (rPlus - rMinus) / (2.0 * eps);
-      Vec9 anlCol = nextVelJac.col(i);
-      double err =
-          (numCol - anlCol).norm() / std::max(numCol.norm(), 1.0);
-      maxErrNextVel = std::max(maxErrNextVel, err);
-    }
-
-    // --- Numerical Jacobian: gravity (S2, 2 columns) ---
-    auto ortho =
-        small_thing::S2::ortho(gravityVec); // 2x3
-    for (int i = 0; i < 2; i++) {
-      GravityData gPlus{
-          .radius = gravity.radius,
-          .vec = gravityVec + ortho.row(i).transpose() * eps};
-      GravityData gMinus{
-          .radius = gravity.radius,
-          .vec = gravityVec - ortho.row(i).transpose() * eps};
-
-      Vec9 rPlus = evalResidualOnly(
-          preint, calib, prevT, prevVel, nextT, nextVel, gPlus);
-      Vec9 rMinus = evalResidualOnly(
-          preint, calib, prevT, prevVel, nextT, nextVel, gMinus);
-
-      Vec9 numCol = (rPlus - rMinus) / (2.0 * eps);
-      Vec9 anlCol = gravityJac.col(i);
-      double err =
-          (numCol - anlCol).norm() / std::max(numCol.norm(), 1.0);
-      maxErrGravity = std::max(maxErrGravity, err);
-    }
-
-    // --- Numerical Jacobian: calibration ---
-    const double calibEps = 1e-7;
-    for (int i = 0; i < eStateSize; i++) {
-      const bool isTimeOffset =
-          i == jacInd.referenceImuTimeOffsetIdx() ||
-          i == jacInd.gyroAccelTimeOffsetIdx();
-      const double thisEps = isTimeOffset ? 1e-5 : calibEps;
-
-      VecX delta = VecX::Zero(eStateSize);
-      ImuCalibParam calibPlus = calib, calibMinus = calib;
-      delta[i] = thisEps;
-      calibPlus.boxPlus(delta);
-      delta[i] = -thisEps;
-      calibMinus.boxPlus(delta);
-
-      Vec9 rPlus = evalResidualOnly(
-          preint, calibPlus, prevT, prevVel, nextT, nextVel, gravity);
-      Vec9 rMinus = evalResidualOnly(
-          preint, calibMinus, prevT, prevVel, nextT, nextVel, gravity);
-
-      Vec9 numCol = (rPlus - rMinus) / (2.0 * thisEps);
-      Vec9 anlCol = calibJac.col(i);
-      double err =
-          (numCol - anlCol).norm() / std::max(numCol.norm(), 1.0);
-      if (isTimeOffset) {
-        maxErrCalibTime = std::max(maxErrCalibTime, err);
-      } else {
-        maxErrCalib = std::max(maxErrCalib, err);
-      }
-    }
+    const Vec3 earth = trial % 2 ? earthRate : Vec3(Vec3::Zero());
+    const JacobianErrors e = checkJacobians(preint, calib, s, earth, 1e-7);
+    worst.prevPose = std::max(worst.prevPose, e.prevPose);
+    worst.prevVel = std::max(worst.prevVel, e.prevVel);
+    worst.nextPose = std::max(worst.nextPose, e.nextPose);
+    worst.nextVel = std::max(worst.nextVel, e.nextVel);
+    worst.gravity = std::max(worst.gravity, e.gravity);
+    worst.calib = std::max(worst.calib, e.calib);
   }
-
-  std::cout << "\n=== Inertial Factor Jacobian Test [" << label << "] ===\n";
-  auto tag = [](bool ok) { return ok ? "PASS" : "FAIL"; };
-  bool prevPoseOk = maxErrPrevPose < 1e-5;
-  bool prevVelOk = maxErrPrevVel < 1e-5;
-  bool nextPoseOk = maxErrNextPose < 1e-5;
-  bool nextVelOk = maxErrNextVel < 1e-5;
-  bool gravityOk = maxErrGravity < 1e-5;
-  bool calibOk = maxErrCalib < 1e-5;
-  bool calibTimeOk = maxErrCalibTime < 1e-3;
-
-  std::cout << "  [" << tag(prevPoseOk) << "] prev_pose:   " << maxErrPrevPose
-            << "\n";
-  std::cout << "  [" << tag(prevVelOk) << "] prev_vel:    " << maxErrPrevVel
-            << "\n";
-  std::cout << "  [" << tag(nextPoseOk) << "] next_pose:   " << maxErrNextPose
-            << "\n";
-  std::cout << "  [" << tag(nextVelOk) << "] next_vel:    " << maxErrNextVel
-            << "\n";
-  std::cout << "  [" << tag(gravityOk) << "] gravity:     " << maxErrGravity
-            << "\n";
-  std::cout << "  [" << tag(calibOk) << "] calib:       " << maxErrCalib
-            << "\n";
-  std::cout << "  [" << tag(calibTimeOk) << "] calib_time:  " << maxErrCalibTime
-            << "\n";
-
-  EXPECT_LT(maxErrPrevPose, 1e-5);
-  EXPECT_LT(maxErrPrevVel, 1e-5);
-  EXPECT_LT(maxErrNextPose, 1e-5);
-  EXPECT_LT(maxErrNextVel, 1e-5);
-  EXPECT_LT(maxErrGravity, 1e-5);
-  EXPECT_LT(maxErrCalib, 1e-5);
-  EXPECT_LT(maxErrCalibTime, 1e-3);
+  printJacobianErrors(
+      perturbNextState ? "short intervals, nonzero error:" : "short intervals, zero error:", worst);
+  expectJacobians(worst, 1e-5);
 }
+
+} // namespace
 
 TEST(TestInertialFactor, JacobiansAtZero) {
   runJacobianTest(false);
@@ -465,148 +365,112 @@ TEST(TestInertialFactor, JacobiansAtNonzero) {
   runJacobianTest(true);
 }
 
-// ---------------------------------------------------------------------------
-// TEST: Linearization stability
-// ---------------------------------------------------------------------------
-static void runLinearizationStabilityTest(bool perturbNextState) {
-  const char* label =
-      perturbNextState ? "nonzero-residual" : "zero-residual";
-  std::mt19937 g(99);
-
+// The calibration far from the pre-integration's evaluation point: rotation correction |J d| of
+// 0, 0.05, 0.15 and 0.25 rad on the long interval. The derivative of the corrected rotation has to
+// be exact at any size of J d: d/dc of -log(exp(-c) R^-1 A) is Jl^-1(.) Jl(-c), with
+// c = R^-1 J d. (Adj(R^-1 exp(-J d)) Jl^-1(-J d) instead of R^-1 Jl(-J d), the form of a February
+// version of the fix, is off by about |J d|^2 / 12 relative and fails here.)
+TEST(TestInertialFactor, JacobiansFarFromEvaluationPoint) {
+  std::mt19937 g(7);
   ImuCalibrationOptions estOpts(true);
   ImuCalibrationJacobianIndices jacInd(estOpts);
-  ImuNoiseModelParameters noiseModel;
-  const int eStateSize = estOpts.errorStateSize();
+  pi::ImuNoiseModelParameters noiseModel;
+  const int nT = estOpts.errorStateSize();
+  const auto meas = genSmoothImuMeasurements();
+  const ImuMeasurementModelParameters params0 = pi::factoryImuParams();
+  const auto preint =
+      pi::computePreIntegration(jacInd, meas, params0, noiseModel, kLongStartUs, kLongEndUs);
+  std::printf(
+      "  long interval: %.2f s, rotation %.1f deg\n",
+      preint.rvp.dtSec,
+      preint.rvp.R.log().norm() * 180.0 / M_PI);
+
+  // a direction in the calibration with every component, steps as in ReintegrationLongInterval
+  VecX dir = VecX::Zero(nT);
+  for (const auto& grp : calibGroups(jacInd)) {
+    for (int k = 0; k < grp.n; k++) {
+      dir[grp.idx + k] = grp.step * std::normal_distribution<>(0, 1)(g);
+    }
+  }
+  const double rotPerUnit = (preint.J * dir).head<3>().norm();
+
+  const Vec3 earthRate(0.0, 3.2e-5, 5.4e-5);
+  for (const double rot : {0.0, 0.05, 0.15, 0.25}) {
+    for (const bool perturb : {false, true}) {
+      ImuCalibParam calib = makeCalib(params0, estOpts, jacInd);
+      calib.boxPlus(dir * (rot / rotPerUnit));
+      const States s = makeStates(g, preint, perturb);
+      const JacobianErrors e = checkJacobians(preint, calib, s, earthRate, 1e-6);
+      char label[64];
+      std::snprintf(
+          label, sizeof(label), "|J d| %.2f rad, %s error:", rot, perturb ? "nonzero" : "zero");
+      printJacobianErrors(label, e);
+      expectJacobians(e, 1e-6);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Linearization stability (short random intervals): the factor with the pre-integration computed
+// at a perturbed calibration and its first-order correction back to the calibration of the
+// states changes the error by little
+// ---------------------------------------------------------------------------
+namespace {
+void runLinearizationStabilityTest(bool perturbNextState) {
+  std::mt19937 g(99);
+  ImuCalibrationOptions estOpts(true);
+  ImuCalibrationJacobianIndices jacInd(estOpts);
+  pi::ImuNoiseModelParameters noiseModel;
+  const int nT = estOpts.errorStateSize();
 
   const double targetCorrection = 1e-3;
   const double epsMax = 1e-3;
   const double epsMin = 1e-8;
-
-  double maxDeltaRot = 0, maxDeltaVel = 0, maxDeltaPos = 0;
-  double maxDeltaRotTime = 0, maxDeltaVelTime = 0, maxDeltaPosTime = 0;
-
-  const int64_t timeStartUs = 850'000;
-  const int64_t timeEndUs = 1'150'000;
-
+  double maxDelta = 0, maxDeltaTime = 0;
   for (int trial = 0; trial < 30; trial++) {
-    ImuMeasurementModelParameters imuParams = factoryImuParams();
+    ImuMeasurementModelParameters imuParams = pi::factoryImuParams();
     if (trial > 2) {
-      boxPlus(imuParams, jacInd, randVecX(eStateSize, g) * 0.05);
+      pi::boxPlus(imuParams, jacInd, randVecX(nT, g) * 0.05);
     }
     if (trial % 2 == 1) {
       imuParams.dtReferenceAccelSec = imuParams.dtReferenceGyroSec;
     }
-
-    auto meas = genImuMeasurements(g, 0, 2'000'000);
-    auto preint = computePreIntegration(
-        jacInd, meas, imuParams, noiseModel, timeStartUs, timeEndUs);
-
-    // Random states
-    const SO3 prevRot = SO3::exp(randVec<Vec3>(g));
-    const Vec3 prevTrans = randVec<Vec3>(g) * 2.0;
-    const SE3 prevT(prevRot, prevTrans);
-    const Vec3 prevVel = randVec<Vec3>(g);
-
-    Vec3 gDir = randVec<Vec3>(g);
-    capNorm(gDir, 1.0);
-    const Vec3 gravityVec = gDir.normalized() * 9.81;
-    const GravityData gravity{.radius = gravityVec.norm(), .vec = gravityVec};
-
-    auto [nextT, nextVel] =
-        deriveNextState(preint, prevT, prevVel, gravityVec);
-
-    if (perturbNextState) {
-      Vec3 rotPert = randVec<Vec3>(g).normalized() * 0.087;
-      Vec3 transPert = randVec<Vec3>(g).normalized() * 0.03;
-      Vec6 se3Pert;
-      se3Pert << transPert, rotPert;
-      nextT = SE3::exp(se3Pert) * nextT;
-      nextVel += randVec<Vec3>(g).normalized() * 0.03;
-    }
-
-    ImuCalibParam calib;
-    calib.modelParams = imuParams;
-    calib.estOpts = &estOpts;
-    calib.jacInd = &jacInd;
-
-    // Base residual
-    Vec9 resBase = evalResidualOnly(
-        preint, calib, prevT, prevVel, nextT, nextVel, gravity);
-
-    // Perturb each calibration DOF
-    for (int i = 0; i < eStateSize; i++) {
+    const auto meas = genRandomImuMeasurements(g, 0, 2'000'000);
+    const auto preint =
+        pi::computePreIntegration(jacInd, meas, imuParams, noiseModel, 850'000, 1'150'000);
+    const States s = makeStates(g, preint, perturbNextState);
+    const ImuCalibParam calib = makeCalib(imuParams, estOpts, jacInd);
+    const Vec9 resBase = residual(preint, calib, s);
+    for (int i = 0; i < nT; i++) {
       const bool isTimeOffset =
-          i == jacInd.referenceImuTimeOffsetIdx() ||
-          i == jacInd.gyroAccelTimeOffsetIdx();
-
-      // Adapt epsilon based on J column norm
+          i == jacInd.referenceImuTimeOffsetIdx() || i == jacInd.gyroAccelTimeOffsetIdx();
       const double jColNorm = std::max(preint.J.col(i).norm(), 1e-10);
-      const double epsCap = isTimeOffset ? 1e-7 : epsMax;
-      const double thisEps =
-          std::clamp(targetCorrection / jColNorm, epsMin, epsCap);
-
-      // Skip DOFs where expected second-order error is too large
-      const double expectedErrPerEps = jColNorm * jColNorm * thisEps;
-      if (expectedErrPerEps > 0.1) {
+      const double eps =
+          std::clamp(targetCorrection / jColNorm, epsMin, isTimeOffset ? 1e-7 : epsMax);
+      if (jColNorm * jColNorm * eps > 0.1) {
         continue;
       }
-
-      VecX delta = VecX::Zero(eStateSize);
-      delta[i] = thisEps;
-      ImuMeasurementModelParameters perturbedParams = imuParams;
-      boxPlus(perturbedParams, jacInd, delta);
-
-      // Build preintegration at perturbed linearization point
-      auto perturbedPreint = computePreIntegration(
-          jacInd, meas, perturbedParams, noiseModel, timeStartUs, timeEndUs);
-
-      // Evaluate at ORIGINAL imu_params — correction should compensate
-      Vec9 resPert = evalResidualOnly(
-          perturbedPreint, calib, prevT, prevVel, nextT, nextVel, gravity);
-
-      Vec9 deltaRes = resPert - resBase;
-      double dRot = deltaRes.head<3>().norm() / thisEps;
-      double dVel = deltaRes.segment<3>(3).norm() / thisEps;
-      double dPos = deltaRes.tail<3>().norm() / thisEps;
-
-      if (isTimeOffset) {
-        maxDeltaRotTime = std::max(maxDeltaRotTime, dRot);
-        maxDeltaVelTime = std::max(maxDeltaVelTime, dVel);
-        maxDeltaPosTime = std::max(maxDeltaPosTime, dPos);
-      } else {
-        maxDeltaRot = std::max(maxDeltaRot, dRot);
-        maxDeltaVel = std::max(maxDeltaVel, dVel);
-        maxDeltaPos = std::max(maxDeltaPos, dPos);
-      }
+      VecX delta = VecX::Zero(nT);
+      delta[i] = eps;
+      ImuMeasurementModelParameters perturbed = imuParams;
+      pi::boxPlus(perturbed, jacInd, delta);
+      const auto perturbedPreint =
+          pi::computePreIntegration(jacInd, meas, perturbed, noiseModel, 850'000, 1'150'000);
+      const Vec9 deltaRes = residual(perturbedPreint, calib, s) - resBase;
+      const double d = deltaRes.lpNorm<Eigen::Infinity>() / eps;
+      double& worst = isTimeOffset ? maxDeltaTime : maxDelta;
+      worst = std::max(worst, d);
     }
   }
-
-  std::cout << "\n=== Linearization Stability [" << label << "] ===\n";
-  auto tag = [](bool ok) { return ok ? "PASS" : "FAIL"; };
-  bool rotOk = maxDeltaRot < 2e-1;
-  bool velOk = maxDeltaVel < 2e-1;
-  bool posOk = maxDeltaPos < 2e-1;
-  bool rotTimeOk = maxDeltaRotTime < 2e-1;
-  bool velTimeOk = maxDeltaVelTime < 2e-1;
-  bool posTimeOk = maxDeltaPosTime < 2e-1;
-
-  std::cout << "  [" << tag(rotOk) << "] rot:       " << maxDeltaRot << "\n";
-  std::cout << "  [" << tag(velOk) << "] vel:       " << maxDeltaVel << "\n";
-  std::cout << "  [" << tag(posOk) << "] pos:       " << maxDeltaPos << "\n";
-  std::cout << "  [" << tag(rotTimeOk) << "] rot_time:  " << maxDeltaRotTime
-            << "\n";
-  std::cout << "  [" << tag(velTimeOk) << "] vel_time:  " << maxDeltaVelTime
-            << "\n";
-  std::cout << "  [" << tag(posTimeOk) << "] pos_time:  " << maxDeltaPosTime
-            << "\n";
-
-  EXPECT_LT(maxDeltaRot, 2e-1);
-  EXPECT_LT(maxDeltaVel, 2e-1);
-  EXPECT_LT(maxDeltaPos, 2e-1);
-  EXPECT_LT(maxDeltaRotTime, 2e-1);
-  EXPECT_LT(maxDeltaVelTime, 2e-1);
-  EXPECT_LT(maxDeltaPosTime, 2e-1);
+  std::printf(
+      "  short intervals, %s error: max |error change| / step %.3e (time offsets %.3e)\n",
+      perturbNextState ? "nonzero" : "zero",
+      maxDelta,
+      maxDeltaTime);
+  EXPECT_LT(maxDelta, 2e-1);
+  EXPECT_LT(maxDeltaTime, 2e-1);
 }
+} // namespace
 
 TEST(TestInertialFactor, LinearizationStabilityAtZero) {
   runLinearizationStabilityTest(false);
@@ -614,4 +478,202 @@ TEST(TestInertialFactor, LinearizationStabilityAtZero) {
 
 TEST(TestInertialFactor, LinearizationStabilityAtNonzero) {
   runLinearizationStabilityTest(true);
+}
+
+// ---------------------------------------------------------------------------
+// First-order correction against re-integration, long interval with a large rotation
+// ---------------------------------------------------------------------------
+// For each tangent component of the IMU calibration, moved by a small step d from the
+// pre-integration's evaluation point c0 (c1 = c0 [+] d):
+//   r_base  = error(preint(c0), c0)   (no correction)
+//   r_corr  = error(preint(c0), c1)   (frozen pre-integration + first-order correction J d)
+//   r_reint = error(preint(c1), c1)   (pre-integrated again at c1, no correction)
+// at the same states. Per block (rotation, velocity, position), the mismatch |r_corr - r_reint|
+// must be small against the effect |r_reint - r_base| (second order: the ratio is of the order of
+// the relative size of the step, at most 8e-3 here; it can be larger where the first-order effect
+// on a block happens to be small). With the correction applied on the wrong side of the rotation
+// the ratio of the rotation block is |(I - R^T) u| / |u| for the correction's direction u, up to
+// 2 sin(theta / 2), about 1 for the 63 degrees of this interval.
+TEST(TestInertialFactor, ReintegrationLongInterval) {
+  std::mt19937 g(5);
+  ImuCalibrationOptions estOpts(true);
+  ImuCalibrationJacobianIndices jacInd(estOpts);
+  pi::ImuNoiseModelParameters noiseModel;
+  const int nT = estOpts.errorStateSize();
+  const auto meas = genSmoothImuMeasurements();
+  const ImuMeasurementModelParameters params0 = pi::factoryImuParams();
+  const auto preint0 =
+      pi::computePreIntegration(jacInd, meas, params0, noiseModel, kLongStartUs, kLongEndUs);
+  const ImuCalibParam calib0 = makeCalib(params0, estOpts, jacInd);
+  const States s = makeStates(g, preint0, true);
+  const Vec9 rBase = residual(preint0, calib0, s);
+  std::printf(
+      "  long interval: %.2f s, rotation %.1f deg; per component: effect |r_reint - r_base| and "
+      "ratio |r_corr - r_reint| / effect, rotation / velocity / position\n",
+      preint0.rvp.dtSec,
+      preint0.rvp.R.log().norm() * 180.0 / M_PI);
+
+  const char* blockName[3] = {"rot", "vel", "pos"};
+  for (const auto& grp : calibGroups(jacInd)) {
+    ASSERT_GE(grp.idx, 0);
+    double worst[3] = {0, 0, 0};
+    for (int k = 0; k < grp.n; k++) {
+      VecX d = VecX::Zero(nT);
+      d[grp.idx + k] = grp.step;
+      ImuCalibParam calib1 = calib0;
+      calib1.boxPlus(d);
+      const auto preint1 = pi::computePreIntegration(
+          jacInd, meas, calib1.modelParams, noiseModel, kLongStartUs, kLongEndUs);
+      const Vec9 rCorr = residual(preint0, calib1, s);
+      const Vec9 rReint = residual(preint1, calib1, s);
+      std::string line = "    " + grp.name + "[" + std::to_string(k) + "]";
+      line.resize(30, ' ');
+      for (int b = 0; b < 3; b++) {
+        const double effect = (rReint - rBase).segment<3>(3 * b).norm();
+        const double mismatch = (rCorr - rReint).segment<3>(3 * b).norm();
+        char buf[80];
+        if (effect > 1e-9) { // (no effect: the accelerometer on the rotation)
+          const double ratio = mismatch / effect;
+          worst[b] = std::max(worst[b], ratio);
+          std::snprintf(buf, sizeof(buf), " %s %.2e r=%.2e", blockName[b], effect, ratio);
+        } else {
+          std::snprintf(
+              buf, sizeof(buf), " %s %.2e (mismatch %.1e)", blockName[b], effect, mismatch);
+          EXPECT_LT(mismatch, 1e-9) << grp.name << "[" << k << "] " << blockName[b];
+        }
+        line += buf;
+      }
+      std::printf("%s\n", line.c_str());
+    }
+    for (int b = 0; b < 3; b++) {
+      EXPECT_LT(worst[b], 2e-2) << grp.name << ", " << blockName[b]
+                                << ": first-order correction and re-integration disagree";
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Covariance of the error from the IMU sample noise
+// ---------------------------------------------------------------------------
+// The samples of the long interval with independent Gaussian noise (the noise model's per-sample
+// variances), pre-integrated at the true calibration; the factor's error at the true states (those
+// of the noise-free pre-integration) is then the effect of the noise alone. Its empirical
+// covariance C over N draws, against the model covariance M = inverse of inertialInformation:
+// whitened, L^-1 C L^-T - I with M = L L^T, has entries of the order of 1/sqrt(N) when M is right,
+// and E[e^T M^-1 e] = trace(M^-1 C) is 9. Printed also for rvpCov as it is and with its rotation
+// rows and columns turned by R^T (the rotation noise of rvpCov is on the left of R, the factor's
+// rotation error is R^T times it).
+namespace {
+struct CovCheck {
+  double maxWhitened; // max |L^-1 C L^-T - I|
+  double meanChi2; // trace(M^-1 C)
+  Mat33 blockMax; // max |C - M| / sqrt(C_ii C_jj) per 3x3 block
+};
+
+CovCheck checkCovariance(const Mat99& C, const Mat99& M) {
+  CovCheck r;
+  const Eigen::LLT<Mat99> llt(M);
+  const Mat99 Linv = llt.matrixL().solve(Mat99::Identity());
+  r.maxWhitened = (Linv * C * Linv.transpose() - Mat99::Identity()).cwiseAbs().maxCoeff();
+  r.meanChi2 = llt.solve(C).trace();
+  for (int a = 0; a < 3; a++) {
+    for (int b = 0; b < 3; b++) {
+      double m = 0;
+      for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+          const int ii = 3 * a + i, jj = 3 * b + j;
+          m = std::max(m, std::abs(C(ii, jj) - M(ii, jj)) / std::sqrt(C(ii, ii) * C(jj, jj)));
+        }
+      }
+      r.blockMax(a, b) = m;
+    }
+  }
+  return r;
+}
+
+void printCovCheck(const char* label, const CovCheck& c) {
+  std::printf(
+      "  %-28s max|whitened - I| %.3f  E[chi2] %.3f (9)  max |C - M|/sqrt(C_ii C_jj): "
+      "rot-rot %.3f rot-vel %.3f rot-pos %.3f vel-vel %.3f vel-pos %.3f pos-pos %.3f\n",
+      label,
+      c.maxWhitened,
+      c.meanChi2,
+      c.blockMax(0, 0),
+      c.blockMax(0, 1),
+      c.blockMax(0, 2),
+      c.blockMax(1, 1),
+      c.blockMax(1, 2),
+      c.blockMax(2, 2));
+}
+} // namespace
+
+TEST(TestInertialFactor, ResidualCovariance) {
+  std::mt19937 g(11);
+  ImuCalibrationOptions estOpts(true);
+  ImuCalibrationJacobianIndices jacInd(estOpts);
+  pi::ImuNoiseModelParameters noiseModel;
+  const ImuMeasurementModelParameters params0 = pi::factoryImuParams();
+  const ImuCalibParam calib0 = makeCalib(params0, estOpts, jacInd);
+
+  // the samples around the interval only (speed)
+  std::vector<pi::ImuMeasurement> meas;
+  for (const auto& m : genSmoothImuMeasurements()) {
+    if (m.timestampNs >= (kLongStartUs - 20'000) * 1000 &&
+        m.timestampNs <= (kLongEndUs + 20'000) * 1000) {
+      meas.push_back(m);
+    }
+  }
+  const auto preintTrue =
+      pi::computePreIntegration(jacInd, meas, params0, noiseModel, kLongStartUs, kLongEndUs);
+  const States s = makeStates(g, preintTrue, false);
+  EXPECT_LT(residual(preintTrue, calib0, s).norm(), 1e-9);
+
+  const Vec3 gyroStd = noiseModel.gyroSampleVarianceRad2Sec2.cwiseSqrt();
+  const Vec3 accelStd = noiseModel.accelSampleVarianceM2Sec4.cwiseSqrt();
+  constexpr int kDraws = 2500;
+  Mat99 C = Mat99::Zero();
+  Vec9 mean = Vec9::Zero();
+  std::normal_distribution<> n01(0.0, 1.0);
+  auto noisy = meas;
+  for (int k = 0; k < kDraws; k++) {
+    for (size_t i = 0; i < meas.size(); i++) {
+      for (int a = 0; a < 3; a++) {
+        noisy[i].gyroRadSec[a] = meas[i].gyroRadSec[a] + gyroStd[a] * n01(g);
+        noisy[i].accelMSec2[a] = meas[i].accelMSec2[a] + accelStd[a] * n01(g);
+      }
+    }
+    PreIntegrationData p = preintTrue;
+    p.rvp = pi::integrateMeasurements(noisy, params0, kLongStartUs, kLongEndUs);
+    const Vec9 e = residual(p, calib0, s);
+    mean += e;
+    C += e * e.transpose();
+  }
+  mean /= kDraws;
+  C /= kDraws; // (about the true value 0: the noise has zero mean)
+
+  const Mat99& raw = preintTrue.rvpCov;
+  Mat99 turned = raw;
+  const Mat33 Rt = preintTrue.rvp.R.inverse().matrix();
+  turned.topRows<3>() = (Rt * turned.topRows<3>()).eval();
+  turned.leftCols<3>() = (turned.leftCols<3>() * Rt.transpose()).eval();
+  const Mat99 model = inertialInformation(preintTrue).inverse();
+
+  std::printf(
+      "  %d draws, rotation %.1f deg, |mean| / sigma: rot %.3f vel %.3f pos %.3f\n",
+      kDraws,
+      preintTrue.rvp.R.log().norm() * 180.0 / M_PI,
+      mean.head<3>().norm() / std::sqrt(C.topLeftCorner<3, 3>().trace() / kDraws),
+      mean.segment<3>(3).norm() / std::sqrt(C.block<3, 3>(3, 3).trace() / kDraws),
+      mean.tail<3>().norm() / std::sqrt(C.bottomRightCorner<3, 3>().trace() / kDraws));
+  const CovCheck cRaw = checkCovariance(C, raw);
+  const CovCheck cTurned = checkCovariance(C, turned);
+  const CovCheck cModel = checkCovariance(C, model);
+  printCovCheck("rvpCov as it is:", cRaw);
+  printCovCheck("rvpCov turned by R^T:", cTurned);
+  printCovCheck("inertialInformation^-1:", cModel);
+
+  EXPECT_LT(cModel.maxWhitened, 0.15);
+  EXPECT_NEAR(cModel.meanChi2, 9.0, 0.3);
+  // (the check is sensitive: rvpCov as it is, with its rotation noise in the wrong frame, fails)
+  EXPECT_GT(cRaw.maxWhitened, 0.2);
 }
