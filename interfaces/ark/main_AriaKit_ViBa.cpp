@@ -6,14 +6,17 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <Eigen/Eigenvalues>
@@ -81,6 +84,459 @@ static void dumpRigPoses(const SingleSessionProblem& problem, const std::string&
         "{:.6f} {:.9f} {:.9f} {:.9f} {:.10f} {:.10f} {:.10f} {:.10f}\n",
         timestampUs * 1e-6, p.x(), p.y(), p.z(), q.x(), q.y(), q.z(), q.w());
   }
+}
+
+static std::string gPreintCheck; // --check-preint-lin
+
+// --check-preint-lin <prefix>: does the first-order compensation of the frozen pre-integrations (the
+// factor's J * (calib boxMinus calibEvalPoint)) agree with an actual re-integration at the changed
+// calibration? Runs after the optimization of each pass; everything (calibration values,
+// pre-integrations) is put back as it was, so the run's results do not change.
+//   A. every inertial factor's unweighted 9-vector error with the frozen pre-integrations (i) and after
+//      regenerateAllPreintegrationsFromImuMeasurements() at the current calibration (ii), costs, and
+//      the calibration correction (current boxMinus evaluation point): <prefix>_pass<k>_factors.csv
+//   B. at the re-integrated state (linearization point = current calibration), one tangent component
+//      at a time, every IMU calibration variable moved by +delta: error (a) of the frozen
+//      pre-integrations with the compensation, (b) of pre-integrations regenerated at the moved
+//      calibration; rms over the factors of a - r0, b - r0, a - b per block (rms = sqrt of the mean
+//      squared norm of the 3-vector); also the same at the level of the pre-integration itself (J's
+//      rotation row applied on the left, exp(J d) R, as combineJacs builds it, or on the right,
+//      R exp(J d), as InertialFactor applied it until 2026-12-02): <prefix>_pass<k>_groups.csv
+// Only the IMU calibration variables are touched: poses, velocities, gravity (knots), scale and drift
+// knots, Earth rate and extrinsics stay as they are. See docs/preintegration_rotation_frame.md.
+static void checkPreintLinearization(
+    SingleSessionProblem& problem,
+    SingleSessionAdapter& adapter,
+    small_thing::Optimizer& opt,
+    const std::filesystem::path& outputsDir) {
+  if (gPreintCheck.empty()) {
+    return;
+  }
+  std::filesystem::path prefix(gPreintCheck);
+  if (prefix.is_relative()) {
+    prefix = outputsDir / prefix;
+  }
+  if (!prefix.parent_path().empty()) {
+    std::filesystem::create_directories(prefix.parent_path());
+  }
+  const auto tStart = std::chrono::steady_clock::now();
+
+  // --- the inertial factors: store, index, rigs, IMU, calibration variable
+  std::unordered_map<const small_thing::VarBase*, int64_t> rigOfVar;
+  for (const auto& [r, rig] : problem.inertialPoses()) {
+    rigOfVar[&rig.T_bodyImu_world] = r;
+    rigOfVar[&rig.vel_world] = r;
+    rigOfVar[&rig.omega] = r;
+  }
+  const int numCalib = int(problem.numImuCalibVariables());
+  std::unordered_map<const small_thing::VarBase*, int> calibOfVar;
+  for (int k = 0; k < numCalib; k++) {
+    calibOfVar[&problem.imuCalib_at(k).var] = k;
+  }
+  struct InertialRef {
+    small_thing::FactorStoreBase* store;
+    int64_t i;
+    int64_t rigA, rigB;
+    int imu, calib;
+  };
+  std::vector<InertialRef> fs;
+  int64_t numSkipped = 0, numCalibNotPrevRig = 0, numNoPreint = 0;
+  for (const auto& [tid, store] : opt.factorStores.stores) {
+    if (store->role() != small_thing::FactorStoreBase::kRoleNormal || store->numCosts() == 0) {
+      continue;
+    }
+    const std::string name = store->name();
+    if (name.find("InertialFactor") == std::string::npos ||
+        store->totalErrorDimensionality() != 9 * store->numCosts()) {
+      continue;
+    }
+    // (the factor type: the first template argument of the store)
+    const auto p0 = name.find('<');
+    std::string shortName = p0 == std::string::npos ? name : name.substr(p0 + 1, 160);
+    int64_t numOther = 0, numVarsPerCost = 0;
+    for (int64_t i = 0, n = store->numCosts(); i < n; i++) {
+      std::vector<int64_t> rigs;
+      int calib = -1, numCalibVars = 0;
+      int v = 0;
+      for (;; v++) {
+        const small_thing::VarBase* var = store->costVar(i, v);
+        if (!var) {
+          break;
+        }
+        if (auto it = rigOfVar.find(var); it != rigOfVar.end()) {
+          if (std::find(rigs.begin(), rigs.end(), it->second) == rigs.end()) {
+            rigs.push_back(it->second);
+          }
+        } else if (auto it2 = calibOfVar.find(var); it2 != calibOfVar.end()) {
+          calib = it2->second;
+          numCalibVars++;
+        } else {
+          numOther += (i == 0);
+        }
+      }
+      numVarsPerCost = v;
+      if (rigs.size() != 2 || numCalibVars != 1) {
+        numSkipped++;
+        continue;
+      }
+      if (problem.inertialPose(rigs[0]).timestampUs > problem.inertialPose(rigs[1]).timestampUs) {
+        std::swap(rigs[0], rigs[1]);
+      }
+      const int imu = problem.imuCalib_at(calib).sensorIndex;
+      // the variable that generatePreintegration reads for this interval: that of the previous rig
+      if (&problem.imuCalib(rigs[0], imu).var != &problem.imuCalib_at(calib).var) {
+        numCalibNotPrevRig++;
+      }
+      if (adapter.findPreintegration(rigs[1], imu) == nullptr) {
+        numNoPreint++;
+        continue;
+      }
+      fs.push_back({store.get(), i, rigs[0], rigs[1], imu, calib});
+    }
+    std::cout << fmt::format(
+                     "Pre-integration check: store {}...: {} factors, {} variables each ({} other than "
+                     "rig states and the IMU calibration)",
+                     shortName,
+                     store->numCosts(),
+                     numVarsPerCost,
+                     numOther)
+              << std::endl;
+  }
+  std::sort(fs.begin(), fs.end(), [&](const InertialRef& a, const InertialRef& b) {
+    return std::make_pair(a.imu, problem.inertialPose(a.rigA).timestampUs) <
+        std::make_pair(b.imu, problem.inertialPose(b.rigA).timestampUs);
+  });
+  const int64_t nF = int64_t(fs.size());
+  std::cout << fmt::format(
+                   "Pre-integration check (pass {}): {} inertial factors, {} skipped (not 2 rigs and 1 "
+                   "IMU calibration), {} reading a calibration variable other than the previous rig's, "
+                   "{} without a pre-integration of (next rig, IMU); {} IMU calibration variables",
+                   gPass,
+                   nF,
+                   numSkipped,
+                   numCalibNotPrevRig,
+                   numNoPreint,
+                   numCalib)
+            << std::endl;
+  if (nF == 0 || numCalib == 0) {
+    return;
+  }
+
+  // --- tangent components of the IMU calibration and their perturbations
+  const ImuCalibrationJacobianIndices& jac = *problem.imuCalib_at(0).var.value.jacInd;
+  const int nT = jac.getErrorStateSize();
+  struct Comp {
+    std::string group;
+    int k, t;
+    double delta;
+  };
+  std::vector<Comp> comps;
+  auto addGroup = [&](const std::string& g, int idx, int n, double delta) {
+    if (idx >= 0) {
+      for (int k = 0; k < n; k++) {
+        comps.push_back({g, k, idx + k, delta});
+      }
+    }
+  };
+  addGroup("gyro_bias", jac.gyroBiasIdx(), 3, 1e-5);
+  addGroup("accel_bias", jac.accelBiasIdx(), 3, 1e-3);
+  addGroup("gyro_scale", jac.gyroScaleIdx(), 3, 1e-4); // (tangent: the inverse scale)
+  addGroup("accel_scale", jac.accelScaleIdx(), 3, 1e-4);
+  addGroup("gyro_nonorth", jac.gyroNonorthIdx(), 6, 1e-4);
+  addGroup("accel_nonorth", jac.accelNonorthIdx(), 3, 1e-4);
+  addGroup("ref_time_offset", jac.referenceImuTimeOffsetIdx(), 1, 2e-5);
+  addGroup("gyro_accel_time_offset", jac.gyroAccelTimeOffsetIdx(), 1, 2e-5);
+  {
+    std::string list;
+    for (const auto& c : comps) {
+      if (c.k == 0) {
+        list += fmt::format(" {} (tangent {}, delta {:g})", c.group, c.t, c.delta);
+      }
+    }
+    std::cout << fmt::format("Pre-integration check: error state size {}, groups:{}", nT, list)
+              << std::endl;
+  }
+
+  // --- evaluation of all factors
+  auto evalAll = [&](std::vector<Vec9>& e, std::vector<double>* cost) {
+    e.assign(nF, Vec9::Constant(std::numeric_limits<double>::quiet_NaN()));
+    if (cost) {
+      cost->assign(nF, std::numeric_limits<double>::quiet_NaN());
+    }
+    Eigen::VectorXd err(9);
+    for (int64_t f = 0; f < nF; f++) {
+      if (fs[f].store->unweightedError(fs[f].i, err)) { // (true on failure)
+        continue;
+      }
+      e[f] = err;
+      if (cost) {
+        const auto c = fs[f].store->singleCost(fs[f].i);
+        (*cost)[f] = c.has_value() ? *c : std::numeric_limits<double>::quiet_NaN();
+      }
+    }
+  };
+  // rms over the factors (of IMU `imu`, or all for -1) of the norm of block b of x - y
+  auto rmsBlock = [&](const std::vector<Vec9>& x, const std::vector<Vec9>* y, int b, int imu) {
+    double s = 0.0;
+    int64_t n = 0;
+    for (int64_t f = 0; f < nF; f++) {
+      if (imu >= 0 && fs[f].imu != imu) {
+        continue;
+      }
+      const Vec3 d = y ? Vec3(x[f].segment<3>(3 * b) - (*y)[f].segment<3>(3 * b))
+                       : Vec3(x[f].segment<3>(3 * b));
+      if (d.allFinite()) {
+        s += d.squaredNorm();
+        n++;
+      }
+    }
+    return n > 0 ? std::sqrt(s / n) : std::numeric_limits<double>::quiet_NaN();
+  };
+  auto sumFinite = [](const std::vector<double>& v) {
+    double s = 0.0;
+    for (const double x : v) {
+      s += std::isfinite(x) ? x : 0.0;
+    }
+    return s;
+  };
+  std::set<int> imus;
+  for (const auto& f : fs) {
+    imus.insert(f.imu);
+  }
+
+  // --- saved state (restored exactly at the end)
+  std::vector<ImuCalibParam> savedCalib;
+  for (int k = 0; k < numCalib; k++) {
+    savedCalib.push_back(problem.imuCalib_at(k).var.value);
+  }
+  const auto savedPreints = adapter.preintegrationsCopy();
+
+  // --- A. the actual jump
+  std::vector<Vec9> eI, eII;
+  std::vector<double> costI, costII;
+  evalAll(eI, &costI);
+  std::vector<Eigen::VectorXd> corr(nF, Eigen::VectorXd::Zero(nT));
+  for (int64_t f = 0; f < nF; f++) {
+    const auto* pre = adapter.findPreintegration(fs[f].rigB, fs[f].imu);
+    problem.imuCalib_at(fs[f].calib).var.value.boxMinus(pre->calibEvalPoint, corr[f]);
+  }
+  const auto tRegen0 = std::chrono::steady_clock::now();
+  adapter.regenerateAllPreintegrationsFromImuMeasurements();
+  const double regenSec =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - tRegen0).count();
+  evalAll(eII, &costII);
+  double maxCorrAfterRegen = 0.0;
+  for (int64_t f = 0; f < nF; f++) {
+    const auto* pre = adapter.findPreintegration(fs[f].rigB, fs[f].imu);
+    Eigen::VectorXd d(nT);
+    problem.imuCalib_at(fs[f].calib).var.value.boxMinus(pre->calibEvalPoint, d);
+    maxCorrAfterRegen = std::max(maxCorrAfterRegen, d.cwiseAbs().maxCoeff());
+  }
+  {
+    std::ofstream ofs(fmt::format("{}_pass{}_factors.csv", prefix.string(), gPass));
+    ofs << "imu,rig,rig2,t_s,t2_s,dt_s,calib";
+    for (const char* tag : {"i", "ii"}) {
+      for (int k = 0; k < 9; k++) {
+        ofs << ",e" << k << "_" << tag;
+      }
+    }
+    ofs << ",cost_i,cost_ii";
+    for (const auto& c : comps) {
+      ofs << ",d_" << c.group << c.k;
+    }
+    ofs << "\n";
+    for (int64_t f = 0; f < nF; f++) {
+      const int64_t ta = problem.inertialPose(fs[f].rigA).timestampUs;
+      const int64_t tb = problem.inertialPose(fs[f].rigB).timestampUs;
+      ofs << fmt::format(
+          "{},{},{},{:.6f},{:.6f},{:.6f},{}",
+          fs[f].imu,
+          fs[f].rigA,
+          fs[f].rigB,
+          ta * 1e-6,
+          tb * 1e-6,
+          (tb - ta) * 1e-6,
+          fs[f].calib);
+      for (const auto* e : {&eI, &eII}) {
+        for (int k = 0; k < 9; k++) {
+          ofs << fmt::format(",{:.9g}", (*e)[f][k]);
+        }
+      }
+      ofs << fmt::format(",{:.9g},{:.9g}", costI[f], costII[f]);
+      for (const auto& c : comps) {
+        ofs << fmt::format(",{:.9g}", corr[f][c.t]);
+      }
+      ofs << "\n";
+    }
+  }
+  std::cout << fmt::format(
+                   "Pre-integration check A (pass {}): re-integration at the current calibration took "
+                   "{:.2f} s; largest |calib boxMinus evaluation point| after it {:.3g} (0: the factor "
+                   "and the re-integration read the same variable)",
+                   gPass,
+                   regenSec,
+                   maxCorrAfterRegen)
+            << std::endl;
+  std::cout << fmt::format(
+                   "Pre-integration check A (pass {}): inertial cost (i) frozen + compensation {:.6g}, "
+                   "(ii) re-integrated {:.6g}, change {:+.6g}",
+                   gPass,
+                   sumFinite(costI),
+                   sumFinite(costII),
+                   sumFinite(costII) - sumFinite(costI))
+            << std::endl;
+  for (const int imu : imus) {
+    std::cout << fmt::format(
+                     "Pre-integration check A (pass {}, IMU {}): rms error (i) rot {:.4e} vel {:.4e} "
+                     "pos {:.4e}; (ii) rot {:.4e} vel {:.4e} pos {:.4e}; (ii)-(i) rot {:.4e} vel {:.4e} "
+                     "pos {:.4e}",
+                     gPass,
+                     imu,
+                     rmsBlock(eI, nullptr, 0, imu),
+                     rmsBlock(eI, nullptr, 1, imu),
+                     rmsBlock(eI, nullptr, 2, imu),
+                     rmsBlock(eII, nullptr, 0, imu),
+                     rmsBlock(eII, nullptr, 1, imu),
+                     rmsBlock(eII, nullptr, 2, imu),
+                     rmsBlock(eII, &eI, 0, imu),
+                     rmsBlock(eII, &eI, 1, imu),
+                     rmsBlock(eII, &eI, 2, imu))
+              << std::endl;
+    std::string moved;
+    for (const auto& c : comps) {
+      double s = 0.0, s2 = 0.0;
+      int64_t n = 0;
+      for (int64_t f = 0; f < nF; f++) {
+        if (fs[f].imu == imu) {
+          s += corr[f][c.t];
+          s2 += corr[f][c.t] * corr[f][c.t];
+          n++;
+        }
+      }
+      moved += fmt::format(
+          "\n    {}[{}]: mean {:+.4e} rms {:.4e} ({:.3g} deltas)",
+          c.group,
+          c.k,
+          s / std::max<int64_t>(n, 1),
+          std::sqrt(s2 / std::max<int64_t>(n, 1)),
+          std::sqrt(s2 / std::max<int64_t>(n, 1)) / c.delta);
+    }
+    std::cout << fmt::format(
+                     "Pre-integration check A (pass {}, IMU {}): calibration correction since the "
+                     "pre-integration (over the factors):{}",
+                     gPass,
+                     imu,
+                     moved)
+              << std::endl;
+  }
+
+  // --- B. one component at a time, at the re-integrated state
+  const auto linPreints = adapter.preintegrationsCopy(); // (evaluation point = current calibration)
+  const std::vector<Vec9>& r0 = eII;
+  std::ofstream gcsv(fmt::format("{}_pass{}_groups.csv", prefix.string(), gPass));
+  gcsv << "group,comp,tangent,delta,imu,n";
+  for (const char* b : {"rot", "vel", "pos"}) {
+    gcsv << fmt::format(",{0}_a_r0,{0}_b_r0,{0}_a_b,{0}_ratio", b);
+  }
+  gcsv << ",pre_rot_b,pre_rot_left,pre_rot_right,pre_vel_b,pre_vel_mis,pre_pos_b,pre_pos_mis\n";
+  std::cout << "Pre-integration check B (pass " << gPass
+            << "): per component, rms over the factors of a-r0 / b-r0 / a-b and ratio |a-b|/|b-r0| "
+               "per block (a: frozen + compensation, b: re-integrated); pre: the pre-integration "
+               "alone, rms of the actual change b, of the mismatch with J applied on the left and on "
+               "the right (rotation), of the mismatch (velocity, position)"
+            << std::endl;
+  std::vector<Vec9> eA, eB;
+  for (const auto& c : comps) {
+    for (int k = 0; k < numCalib; k++) {
+      ImuCalibParam v = savedCalib[k];
+      Eigen::VectorXd step = Eigen::VectorXd::Zero(nT);
+      step[c.t] = c.delta;
+      v.boxPlus(step);
+      problem.imuCalib_at(k).var.value = v;
+    }
+    evalAll(eA, nullptr);
+    adapter.regenerateAllPreintegrationsFromImuMeasurements();
+    evalAll(eB, nullptr);
+    // pre-integration level: P0 (at the current calibration) + J d against Pb (re-integrated)
+    std::vector<Vec<7>> pre(nF, Vec<7>::Constant(std::numeric_limits<double>::quiet_NaN()));
+    for (int64_t f = 0; f < nF; f++) {
+      const auto& P0 = linPreints.at({fs[f].rigB, fs[f].imu});
+      const auto* Pb = adapter.findPreintegration(fs[f].rigB, fs[f].imu);
+      Eigen::VectorXd d(nT);
+      problem.imuCalib_at(fs[f].calib).var.value.boxMinus(P0.calibEvalPoint, d);
+      const Vec9 cJ = P0.J * d;
+      const SO3 Rl = SO3::exp(cJ.head<3>()) * P0.rvp.R;
+      const SO3 Rr = P0.rvp.R * SO3::exp(cJ.head<3>());
+      pre[f] << (Pb->rvp.R * P0.rvp.R.inverse()).log().norm(), (Pb->rvp.R * Rl.inverse()).log().norm(),
+          (Pb->rvp.R * Rr.inverse()).log().norm(), (Pb->rvp.dV - P0.rvp.dV).norm(),
+          (Pb->rvp.dV - P0.rvp.dV - cJ.segment<3>(3)).norm(), (Pb->rvp.dP - P0.rvp.dP).norm(),
+          (Pb->rvp.dP - P0.rvp.dP - cJ.segment<3>(6)).norm();
+    }
+    for (int k = 0; k < numCalib; k++) {
+      problem.imuCalib_at(k).var.value = savedCalib[k];
+    }
+    adapter.restorePreintegrations(linPreints);
+    std::vector<int> imuSel = {-1};
+    if (imus.size() > 1) {
+      imuSel.insert(imuSel.end(), imus.begin(), imus.end());
+    }
+    for (const int imu : imuSel) {
+      int64_t n = 0;
+      Vec<7> preRms = Vec<7>::Zero();
+      for (int64_t f = 0; f < nF; f++) {
+        if ((imu < 0 || fs[f].imu == imu) && pre[f].allFinite()) {
+          preRms += pre[f].cwiseAbs2();
+          n++;
+        }
+      }
+      preRms = (preRms / std::max<int64_t>(n, 1)).cwiseSqrt();
+      gcsv << fmt::format("{},{},{},{:g},{},{}", c.group, c.k, c.t, c.delta, imu < 0 ? "all" : std::to_string(imu), n);
+      std::string line = fmt::format(
+          "  {:>22}[{}] d={:<7g} imu {:>3}:", c.group, c.k, c.delta, imu < 0 ? "all" : std::to_string(imu));
+      for (int b = 0; b < 3; b++) {
+        const double ar = rmsBlock(eA, &r0, b, imu), br = rmsBlock(eB, &r0, b, imu),
+                     ab = rmsBlock(eA, &eB, b, imu);
+        const double ratio = br > 0.0 ? ab / br : std::numeric_limits<double>::quiet_NaN();
+        gcsv << fmt::format(",{:.6g},{:.6g},{:.6g},{:.6g}", ar, br, ab, ratio);
+        line += fmt::format(
+            " | {} {:.3e} {:.3e} {:.3e} r={:.3g}", b == 0 ? "rot" : b == 1 ? "vel" : "pos", ar, br, ab, ratio);
+      }
+      for (int k = 0; k < 7; k++) {
+        gcsv << fmt::format(",{:.6g}", preRms[k]);
+      }
+      gcsv << "\n";
+      line += fmt::format(
+          " || pre rot {:.3e} L {:.3e} R {:.3e} vel {:.3e} {:.3e} pos {:.3e} {:.3e}",
+          preRms[0], preRms[1], preRms[2], preRms[3], preRms[4], preRms[5], preRms[6]);
+      std::cout << line << std::endl;
+    }
+  }
+  gcsv.close();
+
+  // --- everything back as it was: the calibration values and the frozen pre-integrations
+  for (int k = 0; k < numCalib; k++) {
+    problem.imuCalib_at(k).var.value = savedCalib[k];
+  }
+  adapter.restorePreintegrations(savedPreints);
+  std::vector<Vec9> eEnd;
+  evalAll(eEnd, nullptr);
+  double maxDiff = 0.0;
+  for (int64_t f = 0; f < nF; f++) {
+    for (int k = 0; k < 9; k++) {
+      if (std::isfinite(eI[f][k]) || std::isfinite(eEnd[f][k])) {
+        maxDiff = std::max(maxDiff, std::abs(eEnd[f][k] - eI[f][k]));
+      }
+    }
+  }
+  std::cout << fmt::format(
+                   "Pre-integration check (pass {}): state restored, largest change of an inertial "
+                   "error against before the check {:.3g} (must be 0); {:.1f} s; written {}_pass{}_*.csv",
+                   gPass,
+                   maxDiff,
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count(),
+                   prefix.string(),
+                   gPass)
+            << std::endl;
 }
 
 // factory IMU time offsets (instantaneous sample times) -> the pre-integration's convention
@@ -800,6 +1256,7 @@ static int runPass(
     auto summary = opt.optimize(settings);
     dumpRigPoses(problem, "end");
     adapter.applyYawKnots();
+    checkPreintLinearization(problem, adapter, opt, outputsDir);
     if (lastPass && (!gLc.matches.empty() || !gLc.tracks.empty()) &&
         !runLoopClosureStage(problem, adapter, opt, settings, outputsDir)) {
       return 1;
@@ -899,6 +1356,13 @@ int main(int argc, const char* argv[]) {
       "Diagnostic: key-rig poses before every iteration and at the end of every optimizer call, "
       "<dir>/p<pass>_c<call>_i<iteration|end>.txt ('t[s] x y z qx qy qz qw' of the body IMU in "
       "the world)");
+  app.add_option(
+      "--check-preint-lin",
+      gPreintCheck,
+      "Diagnostic: after the optimization of each pass, the inertial errors with the frozen "
+      "pre-integrations + first-order calibration compensation against re-integrated ones (the actual "
+      "jump, and one calibration tangent component at a time); <prefix>_pass<k>_factors.csv and "
+      "_groups.csv (relative prefix: in the pass's output folder). The run's results are not changed");
   app.add_option("-i,--input-dir", filterPathIn, "input folder path")->required();
   app.add_option("-o,--output-dir", outputsDir, "Output folder path");
   app.add_option("--rig-start", rigIndexStart, "Index of starting rig in recording");

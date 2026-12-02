@@ -173,6 +173,26 @@ class SingleSessionAdapter {
 
   int64_t regenerateAllPreintegrationsFromImuMeasurements();
 
+  // [diagnostic, --check-preint-lin] the pre-integrations by (next rig, IMU): a copy of them, the
+  // copy put back value by value (the factors hold references to the map's elements, which a
+  // whole-map assignment could re-pair with other keys), and the one of a factor (null: none)
+  using PreIntegrationMap = std::unordered_map<RigSensorIndices, PreIntegrationData, pair_hash>;
+  PreIntegrationMap preintegrationsCopy() const {
+    return recomputedPreInts_;
+  }
+  void restorePreintegrations(const PreIntegrationMap& saved) {
+    for (auto it = recomputedPreInts_.begin(); it != recomputedPreInts_.end();) {
+      it = saved.count(it->first) ? std::next(it) : recomputedPreInts_.erase(it);
+    }
+    for (const auto& [key, value] : saved) {
+      recomputedPreInts_[key] = value;
+    }
+  }
+  const PreIntegrationData* findPreintegration(int64_t nextRigIndex, int imuIndex) const {
+    const auto it = recomputedPreInts_.find({nextRigIndex, imuIndex});
+    return it == recomputedPreInts_.end() ? nullptr : &it->second;
+  }
+
   void updateRollingShutterData();
 
   // Divide trajectory and points by the scale knots and set the knots back to 1 (the end of a
