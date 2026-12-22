@@ -167,9 +167,13 @@ static const auto kRefine2_loss = small_thing::HuberLoss(kRefine2_loss_radius);
 // triangulate a point
 std::optional<TriangulationResult> SingleSessionAdapter::triangulatePoint(
     const std::vector<int64_t>& obsIndices,
-    int seed) {
+    int seed,
+    int minInliers) {
+  if (minInliers < 0) {
+    minInliers = triangMinInliers_;
+  }
   // count how many observations were inliers
-  if (obsIndices.size() < kMinInlierObs) {
+  if (int64_t(obsIndices.size()) < minInliers) {
     return std::nullopt;
   }
 
@@ -217,7 +221,7 @@ std::optional<TriangulationResult> SingleSessionAdapter::triangulatePoint(
       kRefine1_skipOutliers,
       kRefine1_maxNumIterations,
       kRefine1_loss);
-  if (result.numInlierObservations < kMinNumInliersAfterRefinement) {
+  if (result.numInlierObservations < minInliers) {
     return std::nullopt;
   }
 
@@ -225,11 +229,11 @@ std::optional<TriangulationResult> SingleSessionAdapter::triangulatePoint(
   refineTriangulationResult(
       result,
       obsIndices,
-      kRefine2_outlierThreshold,
+      triangInlierPx_,
       kRefine2_skipOutliers,
       kRefine2_maxNumIterations,
       kRefine2_loss);
-  if (result.numInlierObservations < kMinNumInliersAfterRefinement) {
+  if (result.numInlierObservations < minInliers) {
     return std::nullopt;
   }
 

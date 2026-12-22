@@ -1,7 +1,10 @@
 # Drift knots (4 DoF): an exact, neutral over-parametrization of slow drifts
 
-`--yaw-knot-sec` (default 30; 0: off), `--yaw-knot-shift-std` (1 m/s; 0: yaw only), `--yaw-knot-rate-std`
-(1e-2 rad/s), `--yaw-knot-rate-rw-std` (0). Code: `viba/problem/YawDrift.h`,
+`--yaw-knot-sec` (default 30; 0: off), `--yaw-knot-shift-std` (3e-4 m/s; 0: yaw only), `--yaw-knot-rate-std`
+(1.75e-5 rad/s = 3.6 deg/h), `--yaw-knot-rate-rw-std` (0). The two priors act per iteration (the knots are put
+into the trajectory before every iteration), so they damp the step; until 2026-12-04 the defaults were 1 m/s and
+1e-2 rad/s, the values of the experiments below, which let one step move a long recording by kilometres once the
+damping was small (sequence_3_7 with the Earth rate from GPS). Code: `viba/problem/YawDrift.h`,
 `SingleSessionProblem::yawKnots_*`. Open loop only (see [loop_closure.md](loop_closure.md) for how the loop-closed
 problem keeps them).
 
@@ -47,6 +50,12 @@ factor then depends on at most two knots (`YawDriftPath::knotPairFor`), and the 
 one rig alone that uses its attitude and velocity (rolling shutter, row time) needs no wrapping: velocities are only
 turned, so the body sees the same gravity and velocity whatever the knots. The wrapper appends the two knots as
 variables of the wrapped factor and has exact Jacobians.
+
+**Second IMU** (since 2026-12-04; before, the knots were switched off with more than one IMU): its scale-knot factor
+(`SecondaryImuInertialFactorScaleKnots`) is wrapped in the same way (`SecondaryImuScaleKnotsDrifted[Common]`, separate
+or common extrinsics). Its variables are the body IMU's pose and velocity, which the wrapper moves, and the body
+angular rate and the extrinsics, which are in the body frame and do not change under a turn and shift of the world.
+The Earth-rate conditions are those of the main IMU's factor (test `TestSecondaryImuKnots`).
 
 **Folding.** The knots are put into the variables before every optimizer iteration (`yawKnots_apply`: variables =
 true states, knots = 0, frozen copy taken again). Left to accumulate over a call they take the variables far from

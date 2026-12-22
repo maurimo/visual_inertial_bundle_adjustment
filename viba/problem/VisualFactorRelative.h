@@ -152,6 +152,20 @@ struct VisualFactorHosted {
     return projBaseRes_[1];
   }
 
+  // (diagnostics, --dump-visual-motion)
+  const Vec2& observedPixel() const {
+    return projBaseRes_;
+  }
+  const Mat22& sqrtH() const {
+    return sqrtH_BaseRes_;
+  }
+  bool inverseDepth() const {
+    return inverseDepth_;
+  }
+  const Mat33& R0() const {
+    return R0_;
+  }
+
  private:
   Vec2 projBaseRes_;
   Mat22 sqrtH_BaseRes_;
@@ -211,6 +225,20 @@ struct VisualFactorHostRig {
 
   double imageRow() const {
     return projBaseRes_[1];
+  }
+
+  // (diagnostics, --dump-visual-motion)
+  const Vec2& observedPixel() const {
+    return projBaseRes_;
+  }
+  const Mat22& sqrtH() const {
+    return sqrtH_BaseRes_;
+  }
+  bool inverseDepth() const {
+    return inverseDepth_;
+  }
+  const Mat33& R0() const {
+    return R0_;
   }
 
  private:

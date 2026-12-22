@@ -14,3 +14,32 @@ target_link_libraries(
   TestInertialFactor ark_problem preintegration gtest_main gmock
 )
 gtest_discover_tests(TestInertialFactor)
+add_executable(TestHeadingPrior TestHeadingPrior.cpp)
+target_link_libraries(TestHeadingPrior ark_problem gtest_main)
+gtest_discover_tests(TestHeadingPrior)
+
+add_executable(TestSecondaryImuEarthRate TestSecondaryImuEarthRate.cpp)
+target_link_libraries(
+  TestSecondaryImuEarthRate ark_problem preintegration gtest_main
+)
+gtest_discover_tests(TestSecondaryImuEarthRate)
+
+add_executable(TestSecondaryImuKnots TestSecondaryImuKnots.cpp)
+target_link_libraries(TestSecondaryImuKnots ark_problem preintegration gtest_main)
+gtest_discover_tests(TestSecondaryImuKnots)
+
+add_executable(TestImuExtrChain TestImuExtrChain.cpp)
+target_link_libraries(TestImuExtrChain ark_problem preintegration gtest_main)
+gtest_discover_tests(TestImuExtrChain)
+
+add_executable(TestControlPointPrior TestControlPointPrior.cpp)
+target_link_libraries(TestControlPointPrior ark_problem gtest_main)
+gtest_discover_tests(TestControlPointPrior)
+
+add_executable(TestSensitivity TestSensitivity.cpp)
+target_link_libraries(TestSensitivity ark_problem preintegration gtest_main)
+gtest_discover_tests(TestSensitivity)
+
+add_executable(TestTwoImuSynthetic TestTwoImuSynthetic.cpp)
+target_link_libraries(TestTwoImuSynthetic ark_problem preintegration gtest_main)
+gtest_discover_tests(TestTwoImuSynthetic)

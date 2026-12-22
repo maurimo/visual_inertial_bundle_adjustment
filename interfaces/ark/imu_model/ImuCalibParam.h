@@ -20,7 +20,7 @@ using ImuCalibrationJacobianIndices = ::imu_types::ImuCalibrationJacobianIndices
 using ImuMeasurementModelParameters = ::imu_types::ImuMeasurementModelParameters;
 
 // Hardcoded max sizes.
-constexpr int kImuCalibDataDim = 32;
+constexpr int kImuCalibDataDim = 59; // 32 + extended model: 9 g-sensitivity, 6 axes offsets, 2 x 6 non-linearity
 constexpr int kImuCalibTangentMaxDim = ImuCalibrationJacobianIndices::kMaxCalibrationStateSize;
 
 extern ImuCalibrationOptions kDefaultImuCalibEstimationOptions;

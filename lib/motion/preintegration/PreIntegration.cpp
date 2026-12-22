@@ -201,7 +201,7 @@ PreIntegration computePreIntegration(
         rvp2Jac.leftCols<9>().setZero(); // rvp2 does not depend on rvp1
         rvp2Jac.rightCols(6 + eStateSize) = rvpCompMeasJac * compMeasJac; // rvp(rawMeas2, calib)
 
-        if (transitionToNewAccelMeas && jacInd.gyroAccelTimeOffsetIdx()) {
+        if (transitionToNewAccelMeas && jacInd.gyroAccelTimeOffsetIdx() >= 0) {
           // If transitioning to new accel measurement, the variation given by sliding the boundary
           // to the left is like applying (on the left) a (newMeas - prevMeas) x dt
           Vec3 deltaGyro = gyroRadSec - prevGyroRadSec;

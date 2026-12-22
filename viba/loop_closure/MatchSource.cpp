@@ -129,9 +129,9 @@ bool loadLoopTracks(const std::string& path, std::vector<LoopTrackObs>& out, std
     }
     std::stringstream ss(line);
     std::string item;
-    double v[6];
+    double v[7] = {0, 0, 0, 0, 0, 0, 0}; // (1220lc) an optional 7th number: the row's sqrt_h
     int n = 0;
-    while (n < 6 && std::getline(ss, item, ',')) {
+    while (n < 7 && std::getline(ss, item, ',')) {
       char* end = nullptr;
       v[n] = std::strtod(item.c_str(), &end);
       if (end == item.c_str()) {
@@ -151,6 +151,7 @@ bool loadLoopTracks(const std::string& path, std::vector<LoopTrackObs>& out, std
     o.tUs = std::llround(v[2]);
     o.cam = int(v[3]);
     o.px = Vec2(v[4], v[5]);
+    o.sqrtH = n >= 7 ? v[6] : 0.0;
     out.push_back(o);
   }
   return true;

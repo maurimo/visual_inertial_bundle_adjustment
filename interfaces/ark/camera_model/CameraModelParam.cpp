@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
 #include <camera_model/CameraModelParam.h>
 
 #define DEFAULT_LOG_CHANNEL "ViBa::CameraModelParam"
@@ -67,7 +68,8 @@ double VarSpec<visual_inertial_ba::CameraModelParam>::applyBoxPlus(
   value.model.projectionParamsMut() += step.head(nIntr);
   if (value.estimateReadoutTime) {
     const double timeOffsetSec = value.model.getReadOutTimeSec().value_or(0.0);
-    value.model.getReadOutTimeSecMut() = timeOffsetSec + step[nIntr++];
+    // bounded at 0 (projected step): a negative readout time is not physical
+    value.model.getReadOutTimeSecMut() = std::max(0.0, timeOffsetSec + step[nIntr++]);
   }
   if (value.estimateTimeOffset) {
     value.model.getTimeOffsetSecDeviceCameraMut() += step[nIntr++];

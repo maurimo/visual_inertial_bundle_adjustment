@@ -5,13 +5,18 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <viba/common/Settings.h>
 #include <viba/single_session/SingleSessionAdapter.h>
 #include <viba/single_session/Triangulation.h>
 
+#include <fmt/format.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <fstream>
 #include <limits>
+#include <sstream>
+#include <unordered_set>
 
 #define DEFAULT_LOG_CHANNEL "ViBa::InitPointTracks"
 #include <logging/Log.h>
@@ -63,6 +68,59 @@ SingleSessionAdapter::SkyMeasure SingleSessionAdapter::skyMeasure(
   return m;
 }
 
+// --point-init-csv (1211o): '#' comments, fields separated by blanks or commas; rows of 12 fields are a causal
+// filter's points.txt (id n_rows n_used_in_fit host_line host_cam X Y Z rho iterations cost_huber status: status 0
+// and finite X Y Z used), rows of 4 fields are "id X Y Z" (finite X Y Z used)
+void SingleSessionAdapter::pointInitRead(const InitSettings& s) {
+  pointInitById_.clear();
+  pointInitCsv_ = s.pointInitCsv;
+  if (s.pointInitCsv.empty()) {
+    return;
+  }
+  std::ifstream f(s.pointInitCsv);
+  XR_CHECK(f.good(), "--point-init-csv: cannot read {}", s.pointInitCsv);
+  std::string line;
+  int64_t nRows = 0, nStatus = 0, nNonFinite = 0, lineNo = 0;
+  while (std::getline(f, line)) {
+    lineNo++;
+    const auto hash = line.find('#');
+    if (hash != std::string::npos) {
+      line.resize(hash);
+    }
+    std::replace(line.begin(), line.end(), ',', ' ');
+    std::stringstream ss(line);
+    std::vector<std::string> tok;
+    for (std::string t; ss >> t;) {
+      tok.push_back(t);
+    }
+    if (tok.empty()) {
+      continue;
+    }
+    XR_CHECK(
+        tok.size() == 12 || tok.size() == 4,
+        "--point-init-csv {} line {}: 12 fields (points.txt) or 4 (id X Y Z) expected, {} found",
+        s.pointInitCsv, lineNo, tok.size());
+    nRows++;
+    const int x0 = tok.size() == 12 ? 5 : 1;
+    if (tok.size() == 12 && std::stoi(tok[11]) != 0) {
+      nStatus++;
+      continue;
+    }
+    const Vec3 p(std::stod(tok[x0]), std::stod(tok[x0 + 1]), std::stod(tok[x0 + 2]));
+    if (!p.array().isFinite().all()) {
+      nNonFinite++;
+      continue;
+    }
+    const auto [it, inserted] = pointInitById_.emplace(std::stoll(tok[0]), p);
+    XR_CHECK(inserted, "--point-init-csv {}: point id {} given twice", s.pointInitCsv, tok[0]);
+  }
+  if (verbosity_ != Muted) {
+    XR_LOGI(
+        "Point start positions (--point-init-csv {}, 1211o): {} rows, {} used, {} with status != 0, {} not finite",
+        s.pointInitCsv, nRows, pointInitById_.size(), nStatus, nNonFinite);
+  }
+}
+
 void SingleSessionAdapter::initPointsFromObservations() {
   int64_t usedObs = 0, totalObs = 0, triedTracks = 0, skippedTracks = 0;
   // sky points: counts by distance and by distance over baseline, for the log
@@ -73,10 +131,76 @@ void SingleSessionAdapter::initPointsFromObservations() {
   std::array<int64_t, 5> aboveByDist{}, aboveByRatio{}, belowByDist{}, belowByRatio{};
   int64_t aboveTracks = 0, skyTracks = 0, skyObs = 0;
   std::vector<int64_t> filteredObsIndices;
+  constexpr int kSeedOffset = 1729; // to map point ids to ransac seeds
+  // --point-init-csv (1211o): seeded tracks, observations kept / dropped by the projection, tracks dropped (none
+  // left), the file's ids met in the input (to list the others)
+  int64_t seedTracks = 0, seedObs = 0, seedProjDropped = 0, seedTracksDropped = 0;
+  std::unordered_set<int64_t> seedIdsMet;
   for (auto [ptId, ptIndex] : matcher_.pointIdToPointIndex) {
     XR_CHECK_LT(ptIndex, matcher_.pointIndexToObsIndices.size());
     filterPointObservations(filteredObsIndices, matcher_.pointIndexToObsIndices[ptIndex]);
-    if (filteredObsIndices.size() < triangulation::kMinInlierObs) {
+    if (!controlPointById_.empty()) {
+      // control point: all its observations at used key rigs, no gate (same place in the order of
+      // the variables as an ordinary track)
+      const auto cp = controlPointById_.find(ptId);
+      if (cp != controlPointById_.end()) {
+        controlPointInit(controlPoints_[cp->second], filteredObsIndices, ptId + kSeedOffset);
+        filteredObsIndices.clear();
+        continue;
+      }
+    }
+    if (!pointInitById_.empty()) {
+      // (1211o, --point-init-csv) a listed point: no triangulation, it starts at the file's world position with all
+      // its observations at used key rigs (no RANSAC, no gate, no minimum count) less those whose projection fails
+      // (behind the camera, outside the valid region); same place in the order of the variables as any track
+      const auto seed = pointInitById_.find(ptId);
+      if (seed != pointInitById_.end()) {
+        if (filteredObsIndices.empty()) {
+          continue; // (no observation at the used key rigs: counted as an id without a track)
+        }
+        seedIdsMet.insert(ptId);
+        const Vec3& pointWorld = seed->second;
+        std::vector<int64_t> kept;
+        kept.reserve(filteredObsIndices.size());
+        for (const auto obsIndex : filteredObsIndices) {
+          const auto& procObs = fData_.trackingObservations[obsIndex];
+          const int64_t rigIndex = findOrDie(matcher_.timestampToRigIndex, procObs.captureTimestampUs);
+          const int64_t cameraIndex = procObs.cameraIndex;
+          // (as the triangulation's refinement: rig pose at the observation's image row)
+          const SE3 T_bodyImu_world = triangulation::kModelRollingShutter
+              ? prob_.T_bodyImu_world_atImageRow(rigIndex, cameraIndex, procObs.projectionBaseRes[1])
+              : prob_.inertialPose(rigIndex).T_bodyImu_world.value;
+          const SE3 T_cam_world = prob_.T_Cam_BodyImu(rigIndex, cameraIndex).var.value * T_bodyImu_world;
+          Vec2 imgPt;
+          if (prob_.cameraModel(rigIndex, cameraIndex).var.value.project(T_cam_world * pointWorld, imgPt)) {
+            kept.push_back(obsIndex);
+          } else {
+            seedProjDropped++;
+          }
+        }
+        filteredObsIndices.clear();
+        if (kept.empty()) {
+          seedTracksDropped++;
+          continue;
+        }
+        const SkyMeasure sky = skyMeasure(pointWorld, kept);
+        const bool above = sky.minElevationRad >= skyMinElevationRad;
+        if (above &&
+            ((skyMinDist_ > 0.0 && sky.minDist > skyMinDist_) ||
+             (skyMinDistOverBaseline_ > 0.0 && sky.minDist > skyMinDistOverBaseline_ * sky.baseline))) {
+          skyTracks++;
+          skyObs += kept.size();
+          continue;
+        }
+        seedTracks++;
+        seedObs += kept.size();
+        const int64_t varIndex = prob_.pointTrack_addNew(pointWorld);
+        XR_CHECK_EQ(varIndex, int64_t(pointTrackObservations_.size()));
+        pointTrackObservations_.push_back(std::move(kept));
+        continue;
+      }
+    }
+    if (int64_t(filteredObsIndices.size()) < triangMinInliers_) {
       skippedTracks += !filteredObsIndices.empty(); // some observations, but still too short track
       filteredObsIndices.clear();
       continue;
@@ -85,7 +209,6 @@ void SingleSessionAdapter::initPointsFromObservations() {
     triedTracks++;
     totalObs += filteredObsIndices.size();
 
-    constexpr int kSeedOffset = 1729; // to map point ids to ransac seeds
     auto maybeTriangulationResult = triangulatePoint(filteredObsIndices, ptId + kSeedOffset);
     if (maybeTriangulationResult) {
       const SkyMeasure sky = skyMeasure(
@@ -113,6 +236,26 @@ void SingleSessionAdapter::initPointsFromObservations() {
     }
 
     filteredObsIndices.clear();
+  }
+  controlPointsCheckAndLog();
+  if (verbosity_ != Muted && !pointInitById_.empty()) {
+    std::vector<int64_t> missing;
+    for (const auto& [id, _] : pointInitById_) {
+      if (seedIdsMet.count(id) == 0) {
+        missing.push_back(id);
+      }
+    }
+    std::sort(missing.begin(), missing.end());
+    std::string some;
+    for (size_t i = 0; i < std::min<size_t>(missing.size(), 10); i++) {
+      some += fmt::format("{}{}", i == 0 ? "" : " ", missing[i]);
+    }
+    XR_LOGI(
+        "Points from --point-init-csv (1211o): {} tracks seeded, {} observations kept, {} dropped by the projection, "
+        "{} tracks dropped (no observation left); {} of the file's {} ids have no track at the used key rigs of the "
+        "input{}",
+        seedTracks, seedObs, seedProjDropped, seedTracksDropped, missing.size(), pointInitById_.size(),
+        missing.empty() ? std::string() : " (first: " + some + ")");
   }
   if (verbosity_ != Muted) {
     XR_LOGI(

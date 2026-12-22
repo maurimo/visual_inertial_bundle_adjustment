@@ -13,6 +13,15 @@
 #include <rolling_shutters/RollingShutterData.h>
 #include <viba/common/Enumerate.h>
 
+#include <fmt/format.h>
+#include <array>
+#include <limits>
+#include <map>
+#include <tuple>
+#include <utility>
+#include <ostream>
+#include <unordered_map>
+
 #include <logging/Checks.h>
 #define DEFAULT_LOG_CHANNEL "ViBa::VisualFactor"
 #include <logging/Log.h>
@@ -115,6 +124,14 @@ struct VisualFactor {
 
   double imageRow() const {
     return projBaseRes_[1];
+  }
+
+  // (diagnostics, --dump-visual-motion)
+  const Vec2& observedPixel() const {
+    return projBaseRes_;
+  }
+  const Mat22& sqrtH() const {
+    return sqrtH_BaseRes_;
   }
 
  private:
@@ -426,6 +443,54 @@ struct RollingShutterVisualFactorHostRig {
   const double* extraDtSec_;
 };
 
+// (1214a) --point-cam-offset-std-px: a visual factor with a per-(point, camera) constant image offset b added to the
+// projection, whitened error sqrtH (proj + b - obs) = inner error + sqrtH b, d/db = sqrtH. Inner: any visual factor
+// of N variables; the wrapper's variables are the inner ones followed by b. The name starts with "VisualFactor" on
+// purpose (the visual stores are found by name, the point is variable 0 as in every visual factor).
+template <class Inner, int N>
+struct VisualFactorPointCamOffset {
+  VisualFactorPointCamOffset(const Inner& inner, const Mat22& sqrtH_BaseRes)
+      : inner_(inner), sqrtH_BaseRes_(sqrtH_BaseRes) {}
+
+  // arguments: the N inner values, b, the N inner Jacobians, b's Jacobian
+  template <class... A>
+  std::optional<Vec2> operator()(A&&... a) const {
+    static_assert(sizeof...(A) == 2 * N + 2, "VisualFactorPointCamOffset: wrong number of arguments");
+    auto t = std::forward_as_tuple(std::forward<A>(a)...);
+    return call(t, std::make_index_sequence<N>{});
+  }
+
+ private:
+  template <class T, size_t... I>
+  std::optional<Vec2> call(T& t, std::index_sequence<I...>) const {
+    const std::optional<Vec2> err = inner_(std::get<I>(t)..., std::get<N + 1 + I>(t)...);
+    if (!err.has_value()) {
+      return {};
+    }
+    const Vec2& b = std::get<N>(t);
+    Ref<Mat22> b_Jacobian = std::get<2 * N + 1>(t);
+    if (!isNull(b_Jacobian)) {
+      b_Jacobian = sqrtH_BaseRes_;
+    }
+    return *err + sqrtH_BaseRes_ * b;
+  }
+
+  Inner inner_;
+  Mat22 sqrtH_BaseRes_;
+};
+
+// (1214a) zero-mean prior of a per-(point, camera) image offset: b / sigma
+struct PointCamOffsetPrior {
+  explicit PointCamOffsetPrior(double sigmaPx) : invSigma_(1.0 / sigmaPx) {}
+  Vec2 operator()(const Vec2& b, Ref<Mat22> b_Jacobian) const {
+    if (!isNull(b_Jacobian)) {
+      b_Jacobian = invSigma_ * Mat22::Identity();
+    }
+    return invSigma_ * b;
+  }
+  double invSigma_;
+};
+
 void SingleSessionProblem::addVisualFactor(
     int64_t rigIndex,
     int64_t cameraIndex,
@@ -433,7 +498,8 @@ void SingleSessionProblem::addVisualFactor(
     const Vec2& projBaseRes,
     const Mat22& sqrtH_BaseRes,
     const SoftLossType& reprojErrorLoss,
-    const double* timeShiftSec) {
+    const double* timeShiftSec,
+    Point2DVariable* pointCamOffset) {
   const int64_t cameraModelIndex = findOrDie(rigCamToModelIndex_, {rigIndex, cameraIndex});
   const int64_t cameraExtrinsicsIndex = findOrDie(rigCamToExtrIndex_, {rigIndex, cameraIndex});
 
@@ -446,7 +512,30 @@ void SingleSessionProblem::addVisualFactor(
   small_thing::FactorStoreBase* factorStorePtr;
   int64_t factorIndex;
 
-  if (camVar.value.hasTimeOffset() || camVar.value.isRollingShutter() ||
+  if (pointCamOffset != nullptr) { // (1214a)
+    if (camVar.value.hasTimeOffset() || camVar.value.isRollingShutter() || timeShiftSec != nullptr) {
+      const auto& rsData = findOrDie(rigToRSData_, rigIndex);
+      std::tie(factorStorePtr, factorIndex) = opt_.addFactor(
+          VisualFactorPointCamOffset<RollingShutterVisualFactor, 5>(
+              RollingShutterVisualFactor(projBaseRes, sqrtH_BaseRes, rsData, timeShiftSec), sqrtH_BaseRes),
+          reprojErrorLoss,
+          pointTrackVar,
+          rigVar.T_bodyImu_world,
+          T_Cam_BodyImu_var,
+          camVar,
+          rigVar.vel_world,
+          *pointCamOffset);
+    } else {
+      std::tie(factorStorePtr, factorIndex) = opt_.addFactor(
+          VisualFactorPointCamOffset<VisualFactor, 4>(VisualFactor(projBaseRes, sqrtH_BaseRes), sqrtH_BaseRes),
+          reprojErrorLoss,
+          pointTrackVar,
+          rigVar.T_bodyImu_world,
+          T_Cam_BodyImu_var,
+          camVar,
+          *pointCamOffset);
+    }
+  } else if (camVar.value.hasTimeOffset() || camVar.value.isRollingShutter() ||
       timeShiftSec != nullptr) {
     const auto& rsData = findOrDie(rigToRSData_, rigIndex);
     std::tie(factorStorePtr, factorIndex) = opt_.addFactor(
@@ -483,7 +572,8 @@ void SingleSessionProblem::addVisualFactor(
     const Vec2& projBaseRes,
     const Mat22& sqrtH_BaseRes,
     const SoftLossType& reprojErrorLoss,
-    const double* timeShiftSec) {
+    const double* timeShiftSec,
+    Point2DVariable* pointCamOffset) {
   auto& pointTrackVar = pointTrack(pointTrackIndex);
   const PointHost& host = pointTrack_host(pointTrackIndex);
   if (host.rigIndex < 0) { // world coordinates
@@ -494,7 +584,8 @@ void SingleSessionProblem::addVisualFactor(
         projBaseRes,
         sqrtH_BaseRes,
         reprojErrorLoss,
-        timeShiftSec);
+        timeShiftSec,
+        pointCamOffset);
     return;
   }
 
@@ -506,6 +597,74 @@ void SingleSessionProblem::addVisualFactor(
   auto& camVar = cameraModels_[cameraModelIndex].var;
   const bool rollingShutter = camVar.value.hasTimeOffset() || camVar.value.isRollingShutter() ||
       timeShiftSec != nullptr;
+
+  if (pointCamOffset != nullptr) { // (1214a) the same factors with the offset as the last variable
+    XR_CHECK(yawKnots_.empty(), "--point-cam-offset-std-px with the yaw-drift knots is not supported");
+    if (rigIndex == host.rigIndex) {
+      if (rollingShutter) {
+        opt_.addFactor(
+            VisualFactorPointCamOffset<RollingShutterVisualFactorHostRig, 5>(
+                RollingShutterVisualFactorHostRig(
+                    projBaseRes,
+                    sqrtH_BaseRes,
+                    host.inverseDepth,
+                    host.R0,
+                    findOrDie(rigToRSData_, rigIndex),
+                    timeShiftSec),
+                sqrtH_BaseRes),
+            reprojErrorLoss,
+            pointTrackVar,
+            rigVar.T_bodyImu_world,
+            T_Cam_BodyImu_var,
+            camVar,
+            rigVar.vel_world,
+            *pointCamOffset);
+      } else {
+        opt_.addFactor(
+            VisualFactorPointCamOffset<VisualFactorHostRig, 3>(
+                VisualFactorHostRig(projBaseRes, sqrtH_BaseRes, host.inverseDepth, host.R0), sqrtH_BaseRes),
+            reprojErrorLoss,
+            pointTrackVar,
+            T_Cam_BodyImu_var,
+            camVar,
+            *pointCamOffset);
+      }
+    } else {
+      auto& hostVar = findOrDie(inertialPoses_, host.rigIndex);
+      if (rollingShutter) {
+        opt_.addFactor(
+            VisualFactorPointCamOffset<RollingShutterVisualFactorHosted, 6>(
+                RollingShutterVisualFactorHosted(
+                    projBaseRes,
+                    sqrtH_BaseRes,
+                    host.inverseDepth,
+                    host.R0,
+                    findOrDie(rigToRSData_, rigIndex),
+                    timeShiftSec),
+                sqrtH_BaseRes),
+            reprojErrorLoss,
+            pointTrackVar,
+            hostVar.T_bodyImu_world,
+            rigVar.T_bodyImu_world,
+            T_Cam_BodyImu_var,
+            camVar,
+            rigVar.vel_world,
+            *pointCamOffset);
+      } else {
+        opt_.addFactor(
+            VisualFactorPointCamOffset<VisualFactorHosted, 5>(
+                VisualFactorHosted(projBaseRes, sqrtH_BaseRes, host.inverseDepth, host.R0), sqrtH_BaseRes),
+            reprojErrorLoss,
+            pointTrackVar,
+            hostVar.T_bodyImu_world,
+            rigVar.T_bodyImu_world,
+            T_Cam_BodyImu_var,
+            camVar,
+            *pointCamOffset);
+      }
+    }
+    return;
+  }
 
   if (rigIndex == host.rigIndex) {
     if (rollingShutter) {
@@ -641,6 +800,409 @@ void SingleSessionProblem::addVisualFactorWithBias(
       XR_LOGI("RIG/CAM: [{}, {}], RES: {}", rigIndex, cameraIndex, err.value());
     }
   }
+}
+
+// ---- (1214a) per-(point, camera) image offsets ---------------------------------------------------
+int64_t SingleSessionProblem::pointCamOffset_addNew(int64_t trackIndex, int cameraIndex, int kind, double sigmaPx) {
+  XR_CHECK(sigmaPx > 0.0, "point-cam offset: sigma must be > 0");
+  auto& var = pointCamOffsets_.emplace_back(Vec2::Zero());
+  PointCamOffsetInfo info;
+  info.trackIndex = trackIndex;
+  info.cameraIndex = cameraIndex;
+  info.kind = kind;
+  info.sigmaPx = sigmaPx;
+  pointCamOffsetInfo_.push_back(info);
+  opt_.addFactor(PointCamOffsetPrior(sigmaPx), var);
+  return int64_t(pointCamOffsets_.size()) - 1;
+}
+
+void SingleSessionProblem::registerPointCamOffsetVariables() {
+  for (auto& v : pointCamOffsets_) {
+    opt_.registerVariable(v);
+  }
+}
+
+int64_t SingleSessionProblem::writePointCamOffsets(
+    const std::vector<int64_t>& trackPointId,
+    std::ostream& os) const {
+  os << "point_id,camera,kind,n_rows,sigma_px,bu,bv\n";
+  for (size_t i = 0; i < pointCamOffsets_.size(); i++) {
+    const auto& in = pointCamOffsetInfo_[i];
+    const Vec2& b = pointCamOffsets_[i].value;
+    const int64_t pid = in.trackIndex >= 0 && in.trackIndex < int64_t(trackPointId.size())
+        ? trackPointId[in.trackIndex]
+        : in.trackIndex;
+    os << fmt::format(
+        "{},{},{},{},{:.6g},{:.6f},{:.6f}\n", pid, in.cameraIndex, in.kind, in.numRows, in.sigmaPx, b.x(), b.y());
+  }
+  return int64_t(pointCamOffsets_.size());
+}
+
+void SingleSessionProblem::logPointCamOffsets(const std::string& label) const {
+  if (pointCamOffsets_.empty()) {
+    return;
+  }
+  // per (camera, kind): n, rms bu, rms bv, mean (bu, bv), prior cost (0.5 |b / sigma|^2)
+  std::map<std::pair<int, int>, std::array<double, 6>> acc;
+  double priorCost = 0.0;
+  for (size_t i = 0; i < pointCamOffsets_.size(); i++) {
+    const auto& in = pointCamOffsetInfo_[i];
+    const Vec2& b = pointCamOffsets_[i].value;
+    auto& a = acc[{in.cameraIndex, in.kind}];
+    a[0] += 1.0;
+    a[1] += b.x() * b.x();
+    a[2] += b.y() * b.y();
+    a[3] += b.x();
+    a[4] += b.y();
+    a[5] += 0.5 * b.squaredNorm() / (in.sigmaPx * in.sigmaPx);
+    priorCost += 0.5 * b.squaredNorm() / (in.sigmaPx * in.sigmaPx);
+  }
+  XR_LOGI("(1214a) point-cam offsets ({}): {} variables, prior cost {:.6g}", label, pointCamOffsets_.size(), priorCost);
+  for (const auto& [ck, a] : acc) {
+    XR_LOGI(
+        "(1214a)   camera {} {}: n {}, rms bu {:.4f} bv {:.4f} px, mean ({:+.4f}, {:+.4f}) px, prior cost {:.6g}",
+        ck.first,
+        ck.second == 0 ? "corner" : "photometric",
+        int64_t(a[0]),
+        std::sqrt(a[1] / a[0]),
+        std::sqrt(a[2] / a[0]),
+        a[3] / a[0],
+        a[4] / a[0],
+        a[5]);
+  }
+}
+
+// ---- --dump-visual-motion (diagnostics, 1211l) ------------------------------------------------
+namespace {
+
+using DumpPtVar = small_thing::Variable<Vec3>; // (also the rig velocity)
+using DumpPoseVar = small_thing::Variable<SE3>;
+using DumpCamVar = small_thing::Variable<CameraModelParam>;
+using DumpKnotVar = small_thing::Variable<Vec<4>>;
+template <class F, class... V>
+using DumpStore = small_thing::FactorStore<F, false, SoftLossType, V...>;
+using DumpYawRS = YawDrifted<
+    RollingShutterVisualFactorHosted, 2, 1, -1, 2, 5, //
+    Vec3, SE3, SE3, SE3, CameraModelParam, Vec3>;
+using DumpYawGS = YawDrifted<
+    VisualFactorHosted, 2, 1, -1, 2, -1, //
+    Vec3, SE3, SE3, SE3, CameraModelParam>;
+
+// a factor's value at the variables' current values (as FactorStore::rawError)
+template <class F, class Tuple>
+std::optional<Vec2> dumpEval(const F& f, const Tuple& vars) {
+  return std::apply(
+      [&](auto*... v) { return f(v->value..., ((void)v, small_thing::NullRef())...); }, vars);
+}
+
+// the time shift of a rolling-shutter visual factor (RollingShutterVisualFactor,
+// RollingShutterShift): dt = row term + offset term + extra term, in the factor's expression
+struct DumpTimeShift {
+  double rowTerm = 0.0, offsetTerm = 0.0, extraTerm = 0.0, dt = 0.0;
+};
+DumpTimeShift
+dumpTimeShift(double imageRow, const CameraModelParam& cameraModel, const double* extraDtSec) {
+  DumpTimeShift s;
+  const double timeParamFactor = imageRow / cameraModel.imageHeight() - 0.5;
+  s.rowTerm = cameraModel.readoutTimeSec() * timeParamFactor;
+  s.offsetTerm = -cameraModel.timeOffsetSec_Dev_Camera();
+  s.extraTerm = extraDtSec != nullptr ? *extraDtSec : 0.0;
+  s.dt = cameraModel.readoutTimeSec() * timeParamFactor - cameraModel.timeOffsetSec_Dev_Camera() +
+      (extraDtSec != nullptr ? *extraDtSec : 0.0);
+  return s;
+}
+
+} // namespace
+
+int64_t SingleSessionProblem::dumpVisualMotion(
+    const small_thing::Optimizer& opt,
+    const std::vector<int64_t>& trackPointId,
+    std::ostream& os) const {
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kEpsSec = 1e-5; // central difference of the time shift
+  const Mat22 I = Mat22::Identity();
+  std::unordered_map<const small_thing::VarBase*, int64_t> rigOfPose;
+  for (const auto& [r, rig] : inertialPoses_) {
+    rigOfPose[&rig.T_bodyImu_world] = r;
+  }
+  std::unordered_map<const small_thing::VarBase*, int> sensorOfCam;
+  for (const auto& c : cameraModels_) {
+    sensorOfCam[&c.var] = c.sensorIndex;
+  }
+  const RollingShutterData* noRs = nullptr;
+  auto rsDataOf = [&](int64_t rig) {
+    const auto it = rigToRSData_.find(rig);
+    return it == rigToRSData_.end() ? noRs : &it->second;
+  };
+
+  int64_t nRows = 0;
+  // one row. pix0(): the pixel residual (whitening I) of the factor itself; pixAt(extra): the same
+  // with the factor's time model (or, global shutter, the rolling-shutter counterpart) and the
+  // extra time shift *extra; extra0: the factor's own extra shift (nullptr: none)
+  auto emitRow = [&](const auto& store,
+                     int64_t i,
+                     const DumpPtVar* ptVar,
+                     const DumpPoseVar* obsPoseVar, // nullptr: the host rig (no pose variable)
+                     const DumpCamVar* camVar,
+                     const Vec2& obs,
+                     const Mat22& sqrtH,
+                     const double* extra0,
+                     bool rs,
+                     bool yaw,
+                     auto&& pix0,
+                     auto&& pixAt) {
+    const int64_t track = ptVar - pointTracks_.data();
+    const int64_t hostRig =
+        track >= 0 && track < int64_t(pointHosts_.size()) ? pointHosts_[track].rigIndex : -1;
+    const int64_t rig = obsPoseVar != nullptr ? findOrDie(rigOfPose, obsPoseVar) : hostRig;
+    const auto itPose = inertialPoses_.find(rig);
+    const double tSec = itPose == inertialPoses_.end() ? kNaN : static_cast<double>(itPose->second.timestampUs) * 1e-6;
+    const auto itCam = sensorOfCam.find(camVar);
+    const int cam = itCam == sensorOfCam.end() ? -1 : itCam->second;
+    const CameraModelParam& cameraModel = camVar->value;
+
+    Vec2 res(kNaN, kNaN), vel(kNaN, kNaN), white(kNaN, kNaN);
+    const auto w = store.rawError(i);
+    double rho1 = kNaN;
+    if (w.has_value()) {
+      white = *w;
+      rho1 = store.getLoss(i).jet2(white.squaredNorm()).second;
+    }
+    const auto cost = store.singleCost(i);
+    DumpTimeShift shift;
+    try {
+      const auto r0 = pix0();
+      if (r0.has_value()) {
+        res = *r0;
+      }
+      if (rs) {
+        shift = dumpTimeShift(obs.y(), cameraModel, extra0);
+      }
+      const double base = extra0 != nullptr ? *extra0 : 0.0;
+      const double sP = base + kEpsSec, sM = base - kEpsSec;
+      const auto rP = pixAt(&sP);
+      const auto rM = pixAt(&sM);
+      if (rP.has_value() && rM.has_value()) {
+        vel = (*rP - *rM) /
+            (dumpTimeShift(obs.y(), cameraModel, &sP).dt - dumpTimeShift(obs.y(), cameraModel, &sM).dt);
+      }
+    } catch (const std::exception&) { // (RollingShutterData::getEstimate out of range)
+    }
+    // (1211n) the point in world coordinates (its host composed with the host rig's pose)
+    const Vec3 ptW = track >= 0 && track < int64_t(pointTracks_.size()) ? pointTrack_world(track) : Vec3(kNaN, kNaN, kNaN);
+    os << fmt::format(
+        "{},{},{},{},{:.6f},{},{},{},{:.6f},{:.6f},{:.6f},{:.6f},{:.9g},{:.9g},{:.9g},{:.9g},"
+        "{:.9g},{:.9g},{:.9g},{:.9g},{:.9g},{:.9g},{},{:.9g},{:.9g},{:.9g},{:.9g},{:.9g},{:.9g},"
+        "{:.12g},{:.12g},{:.12g}\n",
+        track >= 0 && track < int64_t(trackPointId.size()) ? trackPointId[track] : -1,
+        track,
+        rig,
+        hostRig,
+        tSec,
+        cam,
+        rs ? 1 : 0,
+        yaw ? 1 : 0,
+        obs.x(),
+        obs.y(),
+        obs.x() + res.x(),
+        obs.y() + res.y(),
+        res.x(),
+        res.y(),
+        vel.x(),
+        vel.y(),
+        shift.dt,
+        shift.rowTerm,
+        shift.offsetTerm,
+        shift.extraTerm,
+        cost.has_value() ? *cost : kNaN,
+        rho1,
+        cameraModel.imageHeight(),
+        white.x(),
+        white.y(),
+        sqrtH(0, 0),
+        sqrtH(0, 1),
+        sqrtH(1, 0),
+        sqrtH(1, 1),
+        ptW.x(),
+        ptW.y(),
+        ptW.z());
+    nRows++;
+  };
+
+  // (global shutter: pixAt is the rolling-shutter counterpart on the observing rig's inertial
+  // motion data and velocity variable, nullopt if the rig has no motion data)
+  auto velOf = [&](int64_t rig) -> const Vec3& { return findOrDie(inertialPoses_, rig).vel_world.value; };
+
+  for (const auto& [tid, storePtr] : opt.factorStores.stores) {
+    const small_thing::FactorStoreBase* base = storePtr.get();
+    if (base->role() != small_thing::FactorStoreBase::kRoleNormal) {
+      continue;
+    }
+    const std::string name = base->name();
+    if (name.find("visual_inertial_ba::VisualFactor") == std::string::npos &&
+        name.find("visual_inertial_ba::RollingShutterVisualFactor") == std::string::npos) {
+      continue;
+    }
+    const int64_t before = nRows;
+    if (const auto* s = dynamic_cast<const DumpStore<VisualFactor, DumpPtVar, DumpPoseVar, DumpPoseVar, DumpCamVar>*>(base)) {
+      for (int64_t i = 0; i < int64_t(s->boundFactors.size()); i++) {
+        const auto& f = std::get<0>(s->boundFactors[i]);
+        const auto& v = std::get<1>(s->boundFactors[i]);
+        const int64_t rig = findOrDie(rigOfPose, std::get<1>(v));
+        emitRow(
+            *s, i, std::get<0>(v), std::get<1>(v), std::get<3>(v), f.observedPixel(), f.sqrtH(),
+            nullptr, false, false,
+            [&] { return dumpEval(VisualFactor(f.observedPixel(), I), v); },
+            [&](const double* sh) -> std::optional<Vec2> {
+              const RollingShutterData* rsd = rsDataOf(rig);
+              if (rsd == nullptr) {
+                return {};
+              }
+              return RollingShutterVisualFactor(f.observedPixel(), I, *rsd, sh)(
+                  std::get<0>(v)->value, std::get<1>(v)->value, std::get<2>(v)->value,
+                  std::get<3>(v)->value, velOf(rig), small_thing::NullRef(), small_thing::NullRef(),
+                  small_thing::NullRef(), small_thing::NullRef(), small_thing::NullRef());
+            });
+      }
+    } else if (const auto* s = dynamic_cast<const DumpStore<RollingShutterVisualFactor, DumpPtVar, DumpPoseVar, DumpPoseVar, DumpCamVar, DumpPtVar>*>(base)) {
+      for (int64_t i = 0; i < int64_t(s->boundFactors.size()); i++) {
+        const auto& f = std::get<0>(s->boundFactors[i]);
+        const auto& v = std::get<1>(s->boundFactors[i]);
+        const Vec2& obs = f.visFactor_.observedPixel();
+        auto pixAt = [&](const double* sh) {
+          return dumpEval(RollingShutterVisualFactor(obs, I, f.rsData_, sh), v);
+        };
+        emitRow(
+            *s, i, std::get<0>(v), std::get<1>(v), std::get<3>(v), obs, f.visFactor_.sqrtH(),
+            f.extraDtSec_, true, false, [&] { return pixAt(f.extraDtSec_); }, pixAt);
+      }
+    } else if (const auto* s = dynamic_cast<const DumpStore<VisualFactorHostRig, DumpPtVar, DumpPoseVar, DumpCamVar>*>(base)) {
+      for (int64_t i = 0; i < int64_t(s->boundFactors.size()); i++) {
+        const auto& f = std::get<0>(s->boundFactors[i]);
+        const auto& v = std::get<1>(s->boundFactors[i]);
+        const int64_t track = std::get<0>(v) - pointTracks_.data();
+        const int64_t rig = pointHosts_.at(track).rigIndex;
+        const Vec2& obs = f.observedPixel();
+        emitRow(
+            *s, i, std::get<0>(v), nullptr, std::get<2>(v), obs, f.sqrtH(), nullptr, false, false,
+            [&] { return dumpEval(VisualFactorHostRig(obs, I, f.inverseDepth(), f.R0()), v); },
+            [&](const double* sh) -> std::optional<Vec2> {
+              const RollingShutterData* rsd = rsDataOf(rig);
+              if (rsd == nullptr) {
+                return {};
+              }
+              return RollingShutterVisualFactorHostRig(obs, I, f.inverseDepth(), f.R0(), *rsd, sh)(
+                  std::get<0>(v)->value, findOrDie(inertialPoses_, rig).T_bodyImu_world.value,
+                  std::get<1>(v)->value, std::get<2>(v)->value, velOf(rig), small_thing::NullRef(),
+                  small_thing::NullRef(), small_thing::NullRef(), small_thing::NullRef(),
+                  small_thing::NullRef());
+            });
+      }
+    } else if (const auto* s = dynamic_cast<const DumpStore<RollingShutterVisualFactorHostRig, DumpPtVar, DumpPoseVar, DumpPoseVar, DumpCamVar, DumpPtVar>*>(base)) {
+      for (int64_t i = 0; i < int64_t(s->boundFactors.size()); i++) {
+        const auto& f = std::get<0>(s->boundFactors[i]);
+        const auto& v = std::get<1>(s->boundFactors[i]);
+        const auto& vf = f.visFactor_;
+        const Vec2& obs = vf.observedPixel();
+        auto pixAt = [&](const double* sh) {
+          return dumpEval(
+              RollingShutterVisualFactorHostRig(obs, I, vf.inverseDepth(), vf.R0(), f.rsData_, sh), v);
+        };
+        emitRow(
+            *s, i, std::get<0>(v), std::get<1>(v), std::get<3>(v), obs, vf.sqrtH(), f.extraDtSec_,
+            true, false, [&] { return pixAt(f.extraDtSec_); }, pixAt);
+      }
+    } else if (const auto* s = dynamic_cast<const DumpStore<VisualFactorHosted, DumpPtVar, DumpPoseVar, DumpPoseVar, DumpPoseVar, DumpCamVar>*>(base)) {
+      for (int64_t i = 0; i < int64_t(s->boundFactors.size()); i++) {
+        const auto& f = std::get<0>(s->boundFactors[i]);
+        const auto& v = std::get<1>(s->boundFactors[i]);
+        const int64_t rig = findOrDie(rigOfPose, std::get<2>(v));
+        const Vec2& obs = f.observedPixel();
+        emitRow(
+            *s, i, std::get<0>(v), std::get<2>(v), std::get<4>(v), obs, f.sqrtH(), nullptr, false,
+            false,
+            [&] { return dumpEval(VisualFactorHosted(obs, I, f.inverseDepth(), f.R0()), v); },
+            [&](const double* sh) -> std::optional<Vec2> {
+              const RollingShutterData* rsd = rsDataOf(rig);
+              if (rsd == nullptr) {
+                return {};
+              }
+              return RollingShutterVisualFactorHosted(obs, I, f.inverseDepth(), f.R0(), *rsd, sh)(
+                  std::get<0>(v)->value, std::get<1>(v)->value, std::get<2>(v)->value,
+                  std::get<3>(v)->value, std::get<4>(v)->value, velOf(rig), small_thing::NullRef(),
+                  small_thing::NullRef(), small_thing::NullRef(), small_thing::NullRef(),
+                  small_thing::NullRef(), small_thing::NullRef());
+            });
+      }
+    } else if (const auto* s = dynamic_cast<const DumpStore<RollingShutterVisualFactorHosted, DumpPtVar, DumpPoseVar, DumpPoseVar, DumpPoseVar, DumpCamVar, DumpPtVar>*>(base)) {
+      for (int64_t i = 0; i < int64_t(s->boundFactors.size()); i++) {
+        const auto& f = std::get<0>(s->boundFactors[i]);
+        const auto& v = std::get<1>(s->boundFactors[i]);
+        const auto& vf = f.visFactor_;
+        const Vec2& obs = vf.observedPixel();
+        auto pixAt = [&](const double* sh) {
+          return dumpEval(
+              RollingShutterVisualFactorHosted(obs, I, vf.inverseDepth(), vf.R0(), f.rsData_, sh), v);
+        };
+        emitRow(
+            *s, i, std::get<0>(v), std::get<2>(v), std::get<4>(v), obs, vf.sqrtH(), f.extraDtSec_,
+            true, false, [&] { return pixAt(f.extraDtSec_); }, pixAt);
+      }
+    } else if (const auto* s = dynamic_cast<const DumpStore<DumpYawRS, DumpPtVar, DumpPoseVar, DumpPoseVar, DumpPoseVar, DumpCamVar, DumpPtVar, DumpKnotVar, DumpKnotVar>*>(base)) {
+      for (int64_t i = 0; i < int64_t(s->boundFactors.size()); i++) {
+        const auto& f = std::get<0>(s->boundFactors[i]);
+        const auto& v = std::get<1>(s->boundFactors[i]);
+        const auto& b = f.base();
+        const auto& vf = b.visFactor_;
+        const Vec2& obs = vf.observedPixel();
+        auto pixAt = [&](const double* sh) {
+          return dumpEval(
+              f.withBase(RollingShutterVisualFactorHosted(
+                  obs, I, vf.inverseDepth(), vf.R0(), b.rsData_, sh)),
+              v);
+        };
+        emitRow(
+            *s, i, std::get<0>(v), std::get<2>(v), std::get<4>(v), obs, vf.sqrtH(), b.extraDtSec_,
+            true, true, [&] { return pixAt(b.extraDtSec_); }, pixAt);
+      }
+    } else if (const auto* s = dynamic_cast<const DumpStore<DumpYawGS, DumpPtVar, DumpPoseVar, DumpPoseVar, DumpPoseVar, DumpCamVar, DumpKnotVar, DumpKnotVar>*>(base)) {
+      for (int64_t i = 0; i < int64_t(s->boundFactors.size()); i++) {
+        const auto& f = std::get<0>(s->boundFactors[i]);
+        const auto& v = std::get<1>(s->boundFactors[i]);
+        const auto& b = f.base();
+        const int64_t rig = findOrDie(rigOfPose, std::get<2>(v));
+        const Vec2& obs = b.observedPixel();
+        emitRow(
+            *s, i, std::get<0>(v), std::get<2>(v), std::get<4>(v), obs, b.sqrtH(), nullptr, false,
+            true,
+            [&] {
+              return dumpEval(f.withBase(VisualFactorHosted(obs, I, b.inverseDepth(), b.R0())), v);
+            },
+            // (the image velocity without the yaw drift: the rolling-shutter counterpart of the
+            // undrifted factor)
+            [&](const double* sh) -> std::optional<Vec2> {
+              const RollingShutterData* rsd = rsDataOf(rig);
+              if (rsd == nullptr) {
+                return {};
+              }
+              return RollingShutterVisualFactorHosted(obs, I, b.inverseDepth(), b.R0(), *rsd, sh)(
+                  std::get<0>(v)->value, std::get<1>(v)->value, std::get<2>(v)->value,
+                  std::get<3>(v)->value, std::get<4>(v)->value, velOf(rig), small_thing::NullRef(),
+                  small_thing::NullRef(), small_thing::NullRef(), small_thing::NullRef(),
+                  small_thing::NullRef(), small_thing::NullRef());
+            });
+      }
+    } else {
+      XR_LOGW(
+          "--dump-visual-motion: visual factor store of an unknown type, {} factors not dumped: {}",
+          base->numCosts(),
+          name);
+    }
+    if (nRows - before != base->numCosts() && nRows > before) {
+      XR_LOGW("--dump-visual-motion: {} rows for {} factors of {}", nRows - before, base->numCosts(), name);
+    }
+  }
+  return nRows;
 }
 
 SE3 SingleSessionProblem::T_bodyImu_world_atImageRow(

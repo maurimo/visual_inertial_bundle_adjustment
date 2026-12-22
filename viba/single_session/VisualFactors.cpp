@@ -20,6 +20,10 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <tuple>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,9 +40,13 @@ void SingleSessionAdapter::setPointHosts(const std::string& pointParam, double p
     return;
   }
 
-  int64_t nInverseDepth = 0;
+  int64_t nInverseDepth = 0, nControl = 0;
   std::vector<std::pair<int64_t, int64_t>> timeRig;
   for (size_t ptVarIndex = 0; ptVarIndex < prob_.numPointTrackVariables(); ptVarIndex++) {
+    if (isControlPointVar(ptVarIndex)) {
+      nControl++; // (control points: world coordinates, where their prior is)
+      continue;
+    }
     // host: the rig of the middle observation in time
     timeRig.clear();
     for (const auto& obsIndex : pointTrackObservations_[ptVarIndex]) {
@@ -64,7 +72,10 @@ void SingleSessionAdapter::setPointHosts(const std::string& pointParam, double p
         "Points expressed in a host rig ({}): {} as inverse depth, {} as position",
         pointParam,
         nInverseDepth,
-        prob_.numPointTrackVariables() - nInverseDepth);
+        prob_.numPointTrackVariables() - nInverseDepth - nControl);
+    if (nControl > 0) {
+      XR_LOGI("Control points: {} landmarks kept in world coordinates", nControl);
+    }
   }
 }
 
@@ -76,6 +87,9 @@ void SingleSessionAdapter::addVisualFactors(
     double pointFarDist) {
   // reset loss radius
   prob_.reprojErrorLoss().setSize(trackingObsLossRadius, trackingObsLossCutoff);
+  if (trackingObsLoss_ == "cauchy") {
+    prob_.reprojErrorLoss().setCauchy(trackingObsLossScale_);
+  }
 
   if (optimizeDetectorBias) {
     throw std::runtime_error("Detector bias currently unsupported");
@@ -84,8 +98,31 @@ void SingleSessionAdapter::addVisualFactors(
 
   setPointHosts(pointParam, pointFarDist);
 
-  int64_t nAdded = 0;
+  int64_t nAdded = 0, nRowWeighted = 0, nRowDropped = 0, nRowControl = 0;
+  // --visual-kind-*: observations with a value != 1 per option, and per key
+  const bool kindOn = visualKindOn();
+  int64_t nKind[3] = {0, 0, 0};
+  std::map<std::pair<int, int>, int64_t> nKindKey[3];
+  // (1214a) --point-cam-offset-std-px: offsets created, observations carrying one, landmarks skipped (control points)
+  const bool offOn = pointCamOffsetStdPx_ > 0.0;
+  int64_t nOffRows = 0, nOffControl = 0;
   for (size_t ptVarIndex = 0; ptVarIndex < prob_.numPointTrackVariables(); ptVarIndex++) {
+    // (1214a) the reference camera: the camera of the earliest observation (tie: lowest index)
+    int offRefCam = -1;
+    std::map<int, int64_t> offIndex; // camera -> offset variable of this point
+    if (offOn && isControlPointVar(ptVarIndex)) {
+      nOffControl++;
+    } else if (offOn) {
+      int64_t tMin = std::numeric_limits<int64_t>::max();
+      for (const auto& o : pointTrackObservations_[ptVarIndex]) {
+        const auto& po = fData_.trackingObservations[o];
+        const int c = int(po.cameraIndex);
+        if (po.captureTimestampUs < tMin || (po.captureTimestampUs == tMin && c < offRefCam)) {
+          tMin = po.captureTimestampUs;
+          offRefCam = c;
+        }
+      }
+    }
     for (const auto& obsIndex : pointTrackObservations_[ptVarIndex]) {
       const auto& procObs = fData_.trackingObservations[obsIndex];
       const int64_t rigIndex = findOrDie(matcher_.timestampToRigIndex, procObs.captureTimestampUs);
@@ -93,6 +130,32 @@ void SingleSessionAdapter::addVisualFactors(
       auto& pointTrackVar = prob_.pointTrack(ptVarIndex);
       Vec2 projBaseRes = procObs.projectionBaseRes.cast<double>();
       Mat22 sqrtH_BaseRes = procObs.sqrtH_BaseRes.cast<double>();
+      if (visualRowWeightBelow_ >= 0 && projBaseRes.y() > visualRowWeightBelow_) {
+        if (visualRowWeight_ <= 0) {
+          if (!isControlPointVar(ptVarIndex)) {
+            nRowDropped++;
+            continue;
+          }
+          nRowControl++; // (control points: no observation dropped, weight 1)
+        } else {
+          sqrtH_BaseRes *= std::sqrt(visualRowWeight_); // (the robust loss acts on the weighted residual)
+          nRowWeighted++;
+        }
+      }
+      double kindW = 1.0, kindSigma = 1.0, kindLossScale = 1.0;
+      if (kindOn) {
+        visualKindValues(obsIndex, ptVarIndex, int(cameraIndex), kindW, kindSigma, kindLossScale);
+        const double v[3] = {kindW, kindSigma, kindLossScale};
+        for (int q = 0; q < 3; q++) {
+          if (v[q] != 1.0) {
+            nKind[q]++;
+            nKindKey[q][{int(plsKinds_[obsIndex]), int(cameraIndex)}]++;
+          }
+        }
+        if (kindSigma != 1.0) {
+          sqrtH_BaseRes /= kindSigma; // (inside the loss)
+        }
+      }
 
       if (optimizeDetectorBias) {
         prob_.addVisualFactorWithBias(
@@ -124,22 +187,307 @@ void SingleSessionAdapter::addVisualFactors(
             timeShiftSec = shift;
           }
         }
+        const SoftLossType* loss = &prob_.reprojErrorLoss();
+        if (!visualFamily_.empty()) {
+          // SLAM Dunk's weighting: family x rho(precision r^2), the family taken out of the whitening
+          const auto it = visualFamily_.find(procObs.pointId);
+          const double family = it == visualFamily_.end() ? 1.0 : it->second;
+          if (family != 1.0) {
+            auto& l = visualFamilyLosses_[family];
+            if (!l) {
+              l = std::make_unique<SoftLossType>(prob_.reprojErrorLoss());
+            }
+            sqrtH_BaseRes /= std::sqrt(family);
+            loss = l.get();
+          }
+        }
+        if (kindW != 1.0 || kindLossScale != 1.0) {
+          // --visual-kind-weight / --visual-kind-loss-scale: a copy of the loss per (family, weight,
+          // loss scale), set at the end (after the adaptive scale)
+          const auto it = visualFamily_.find(procObs.pointId);
+          const double family = it == visualFamily_.end() ? 1.0 : it->second;
+          auto& l = visualKindLosses_[{family, kindW, kindLossScale}];
+          if (!l) {
+            l = std::make_unique<SoftLossType>(prob_.reprojErrorLoss());
+          }
+          loss = l.get();
+        }
+        Point2DVariable* offVar = nullptr; // (1214a)
+        if (offRefCam >= 0 && int(cameraIndex) != offRefCam &&
+            (pointCamOffsetCams_.empty() ||
+             std::find(pointCamOffsetCams_.begin(), pointCamOffsetCams_.end(), int(cameraIndex)) !=
+                 pointCamOffsetCams_.end())) {
+          auto it = offIndex.find(int(cameraIndex));
+          if (it == offIndex.end()) {
+            const int kind = (!plsKinds_.empty() && plsKinds_[obsIndex] == 0) ? 0 : 1; // corner : photometric
+            it = offIndex
+                     .emplace(
+                         int(cameraIndex),
+                         prob_.pointCamOffset_addNew(
+                             int64_t(ptVarIndex),
+                             int(cameraIndex),
+                             kind,
+                             kind == 0 ? pointCamOffsetStdCornerPx_ : pointCamOffsetStdPx_))
+                     .first;
+          }
+          prob_.pointCamOffsetInfo(it->second).numRows++;
+          offVar = &prob_.pointCamOffset(it->second);
+          nOffRows++;
+        }
         prob_.addVisualFactor(
             rigIndex,
             cameraIndex,
             static_cast<int64_t>(ptVarIndex),
             projBaseRes,
             sqrtH_BaseRes,
-            prob_.reprojErrorLoss(),
-            timeShiftSec);
+            *loss,
+            timeShiftSec,
+            offVar);
       }
       nAdded++;
     }
   }
   if (verbosity_ != Muted) {
     XR_LOGI("Added (tracking) visual factors: {}", nAdded);
+    if (offOn) {
+      std::string cams;
+      for (int c : pointCamOffsetCams_) {
+        cams += fmt::format("{}{}", cams.empty() ? "" : ",", c);
+      }
+      XR_LOGI(
+          "(1214a) point-cam offsets: {} variables (std photometric {} px, corner {} px, cameras {}), {} observations "
+          "with an offset, {} control-point landmarks without",
+          prob_.numPointCamOffsets(),
+          pointCamOffsetStdPx_,
+          pointCamOffsetStdCornerPx_,
+          cams.empty() ? "all" : cams,
+          nOffRows,
+          nOffControl);
+    }
+    if (visualRowWeightBelow_ >= 0) {
+      XR_LOGI(
+          "Rows below {}: {} observations weighted by {}, {} dropped",
+          visualRowWeightBelow_,
+          nRowWeighted,
+          visualRowWeight_,
+          nRowDropped);
+      if (nRowControl > 0) {
+        XR_LOGI("Rows below {}: {} observations of control points kept", visualRowWeightBelow_, nRowControl);
+      }
+    }
+    const VisualKindSpec* specs[3] = {&visualKindWeight_, &visualKindSigma_, &visualKindLossScale_};
+    const char* names[3] = {"--visual-kind-weight", "--visual-kind-sigma", "--visual-kind-loss-scale"};
+    for (int q = 0; q < 3; q++) {
+      if (specs[q]->text.empty()) {
+        continue;
+      }
+      std::string perKey;
+      for (const auto& [kc, n] : nKindKey[q]) {
+        perKey += fmt::format(" kind {} cam {}: {} (x{:g});", kc.first, kc.second, n, specs[q]->at(kc.first, kc.second));
+      }
+      XR_LOGI(
+          "{} {}: {} observations with a value != 1 (control points excepted){}{}",
+          names[q],
+          specs[q]->text,
+          nKind[q],
+          perKey.empty() ? "" : ":",
+          perKey);
+    }
   }
   plsUpdate();
+  if (trackingObsLoss_ == "cauchy") {
+    if (trackingObsLossAdaptive_ && trackingObsLossAdaptiveFromEnd_ && adaptiveEndMedian_ > 0.0) {
+      // the median of the previous pass's optimized residuals (main: after the optimization)
+      const double med = adaptiveEndMedian_;
+      const double scale = std::clamp(
+          2.3849 * med / std::sqrt(2.0 * std::log(2.0)), trackingObsLossAdaptiveMin_, trackingObsLossAdaptiveMax_);
+      prob_.reprojErrorLoss().setCauchy(scale);
+      if (verbosity_ != Muted) {
+        XR_LOGI(
+            "Reprojection loss: cauchy, adaptive scale {:.3f} (median {} residual {:.3f} at the end of the previous pass)",
+            scale,
+            adaptiveEndResidualKind() == 1 ? "raw" : "whitened",
+            med);
+      }
+    } else if (trackingObsLossAdaptive_) {
+      // SLAM Dunk's rule on the whitened residuals at the start of this pass (current poses, freshly
+      // triangulated points, rolling-shutter row pose; the parasitic-light time shift is left out)
+      std::vector<double> r;
+      for (size_t k = 0; k < prob_.numPointTrackVariables(); k++) {
+        const Vec3 pw = prob_.pointTrack_world(int64_t(k));
+        for (const auto& obsIndex : pointTrackObservations_[k]) {
+          const auto& procObs = fData_.trackingObservations[obsIndex];
+          const int64_t rigIndex = findOrDie(matcher_.timestampToRigIndex, procObs.captureTimestampUs);
+          const int64_t cameraIndex = procObs.cameraIndex;
+          const SE3 T_cam_world = prob_.T_Cam_BodyImu(rigIndex, cameraIndex).var.value *
+              prob_.T_bodyImu_world_atImageRow(rigIndex, cameraIndex, procObs.projectionBaseRes[1]);
+          Vec2 px;
+          Mat23 J;
+          if (prob_.cameraModel(rigIndex, cameraIndex).var.value.project(T_cam_world * pw, px, J)) {
+            if (!visualFamily_.empty() && visualFamilyScaleWhitened_) {
+              // whitened without the family (SLAM Dunk's late scale)
+              const auto it = visualFamily_.find(procObs.pointId);
+              const double family = it == visualFamily_.end() ? 1.0 : it->second;
+              r.push_back((procObs.sqrtH_BaseRes.cast<double>() *
+                           (px - procObs.projectionBaseRes.cast<double>()))
+                              .norm() /
+                          std::sqrt(family));
+            } else if (!visualFamily_.empty()) {
+              r.push_back((px - procObs.projectionBaseRes.cast<double>()).norm()); // raw (SLAM Dunk)
+            } else {
+              r.push_back((procObs.sqrtH_BaseRes.cast<double>() *
+                           (px - procObs.projectionBaseRes.cast<double>()))
+                              .norm());
+            }
+            if (kindOn && (visualFamily_.empty() || visualFamilyScaleWhitened_)) {
+              // --visual-kind-sigma: part of the whitening (not of the raw residual)
+              double w = 1.0, sigma = 1.0, ls = 1.0;
+              visualKindValues(obsIndex, k, int(cameraIndex), w, sigma, ls);
+              if (sigma != 1.0) {
+                r.back() /= sigma;
+              }
+            }
+          }
+        }
+      }
+      if (r.size() > 100) {
+        std::nth_element(r.begin(), r.begin() + r.size() / 2, r.end());
+        const double med = r[r.size() / 2];
+        const double scale = std::clamp(
+            2.3849 * med / std::sqrt(2.0 * std::log(2.0)),
+            trackingObsLossAdaptiveMin_,
+            trackingObsLossAdaptiveMax_);
+        prob_.reprojErrorLoss().setCauchy(scale);
+        if (verbosity_ != Muted) {
+          XR_LOGI(
+              "Reprojection loss: cauchy, adaptive scale {:.3f} (median {} residual {:.3f} of {} observations)",
+              scale,
+              visualFamily_.empty() ? "whitened" : (visualFamilyScaleWhitened_ ? "whitened (no family)" : "raw"),
+              med,
+              r.size());
+        }
+      }
+    } else if (verbosity_ != Muted) {
+      XR_LOGI("Reprojection loss: cauchy, scale {:.3f}", trackingObsLossScale_);
+    }
+  }
+  // the family losses: the reprojection loss as now set, times the family
+  for (auto& [family, l] : visualFamilyLosses_) {
+    *l = prob_.reprojErrorLoss();
+    l->weight = family * prob_.reprojErrorLoss().weight;
+  }
+  if (!visualFamilyLosses_.empty() && verbosity_ != Muted) {
+    XR_LOGI("Visual weighting: {} family losses (family outside the loss)", visualFamilyLosses_.size());
+  }
+  // the kind losses: the reprojection loss as now set (adaptive scale and its clamp included), times
+  // family x weight, its scale times the loss-scale value
+  for (auto& [key, l] : visualKindLosses_) {
+    const auto [family, w, ls] = key;
+    const SoftLossType& base = prob_.reprojErrorLoss();
+    *l = base;
+    l->weight = family * w * base.weight;
+    if (ls != 1.0) {
+      if (base.cauchy) {
+        l->setCauchy(ls * std::sqrt(base.cb));
+      } else {
+        l->setSize(ls * base.a, ls * std::sqrt(base.k2));
+      }
+    }
+    if (verbosity_ != Muted) {
+      XR_LOGI(
+          "Visual kind loss: family {:g}, weight {:g}, loss scale x{:g}: {} {:.4f}, weight {:g}",
+          family,
+          w,
+          ls,
+          l->cauchy ? "cauchy scale" : "huber radius",
+          l->cauchy ? std::sqrt(l->cb) : l->a,
+          l->weight);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// --visual-kind-weight / --visual-kind-sigma / --visual-kind-loss-scale
+
+void SingleSessionAdapter::visualKindInit(const InitSettings& s) {
+  const std::pair<const std::string*, VisualKindSpec*> specs[3] = {
+      {&s.visualKindWeight, &visualKindWeight_},
+      {&s.visualKindSigma, &visualKindSigma_},
+      {&s.visualKindLossScale, &visualKindLossScale_}};
+  const char* names[3] = {"--visual-kind-weight", "--visual-kind-sigma", "--visual-kind-loss-scale"};
+  for (int q = 0; q < 3; q++) {
+    VisualKindSpec& spec = *specs[q].second;
+    spec = VisualKindSpec();
+    spec.text = *specs[q].first;
+    std::stringstream ss(spec.text);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      if (item.empty()) {
+        continue;
+      }
+      const size_t colon = item.find(':');
+      XR_CHECK(colon != std::string::npos, "{}: 'kind:value' or 'kind@cam:value' expected, not '{}'", names[q], item);
+      const std::string key = item.substr(0, colon);
+      double v = 0.0;
+      int kind = 0, cam = -1;
+      try {
+        v = std::stod(item.substr(colon + 1));
+        const size_t at = key.find('@');
+        kind = std::stoi(key.substr(0, at));
+        if (at != std::string::npos) {
+          cam = std::stoi(key.substr(at + 1));
+        }
+      } catch (const std::exception&) {
+        XR_CHECK(false, "{}: bad item '{}'", names[q], item);
+      }
+      XR_CHECK(v > 0.0 && std::isfinite(v), "{}: the value must be positive ('{}')", names[q], item);
+      if (cam >= 0) {
+        spec.byKindCam[{kind, cam}] = v;
+      } else {
+        spec.byKind[kind] = v;
+      }
+    }
+    if (!spec.text.empty() && plsKinds_.empty()) {
+      throw std::runtime_error(fmt::format(
+          "{} needs the observation kinds: obs_kinds.csv of --pls-dir was not read (no --pls-dir, --pls-scale 0, "
+          "no exposures, or its row count differs from the observations')",
+          names[q]));
+    }
+  }
+}
+
+void SingleSessionAdapter::visualKindValues(
+    size_t obsIndex,
+    size_t ptVarIndex,
+    int cam,
+    double& w,
+    double& sigma,
+    double& lossScale) const {
+  w = sigma = lossScale = 1.0;
+  if (!visualKindOn() || plsKinds_.empty() || obsIndex >= plsKinds_.size() || isControlPointVar(ptVarIndex)) {
+    return;
+  }
+  const int kind = plsKinds_[obsIndex];
+  w = visualKindWeight_.at(kind, cam);
+  sigma = visualKindSigma_.at(kind, cam);
+  lossScale = visualKindLossScale_.at(kind, cam);
+}
+
+const SoftLossType* SingleSessionAdapter::visualLossOf(int64_t pointId, double w, double lossScale) const {
+  double family = 1.0;
+  if (!visualFamily_.empty()) {
+    const auto it = visualFamily_.find(pointId);
+    family = it == visualFamily_.end() ? 1.0 : it->second;
+  }
+  if (w != 1.0 || lossScale != 1.0) {
+    const auto it = visualKindLosses_.find({family, w, lossScale});
+    return it == visualKindLosses_.end() ? nullptr : it->second.get();
+  }
+  if (family != 1.0) {
+    const auto it = visualFamilyLosses_.find(family);
+    return it == visualFamilyLosses_.end() ? nullptr : it->second.get();
+  }
+  return &prob_.reprojErrorLoss();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -216,6 +564,25 @@ void SingleSessionAdapter::applyYawKnots() {
         maxShift,
         shifts);
   }
+  if (earthRateGps_) {
+    // the yaw put into the trajectory since the pass start, Psi(t) = integral of the summed rates
+    // from the first rig (largest at a knot time): how far the headings moved away from those of
+    // the GPS alignment through the knots, with the Earth rate held fixed
+    yawKnotsPassSum_.resize(applied.size(), 0.0);
+    double psi = 0.0, maxPsi = 0.0;
+    for (size_t i = 0; i < applied.size(); i++) {
+      yawKnotsPassSum_[i] += applied[i][0];
+      psi += yawKnotsPassSum_[i] * lengths[i];
+      maxPsi = std::max(maxPsi, std::abs(psi));
+    }
+    if (verbosity_ != Muted) {
+      XR_LOGI(
+          "Yaw-drift knots with the Earth rate from GPS: largest |yaw| put into the trajectory "
+          "since the pass start {:.4f} deg (at the end {:+.4f} deg)",
+          maxPsi * 180.0 / M_PI,
+          psi * 180.0 / M_PI);
+    }
+  }
 }
 
 std::vector<std::pair<int64_t, int64_t>> SingleSessionAdapter::trackSpansUs() const {
@@ -229,6 +596,59 @@ std::vector<std::pair<int64_t, int64_t>> SingleSessionAdapter::trackSpansUs() co
     }
     if (!observations.empty()) {
       out.emplace_back(firstUs, lastUs);
+    }
+  }
+  return out;
+}
+
+std::vector<int64_t> SingleSessionAdapter::pointTrackInputIds() const {
+  std::vector<int64_t> out;
+  out.reserve(pointTrackObservations_.size());
+  for (const auto& observations : pointTrackObservations_) {
+    int64_t id = -1;
+    for (size_t i = 0; i < observations.size(); i++) {
+      const int64_t obsId = fData_.trackingObservations[observations[i]].pointId;
+      if (i == 0) {
+        id = obsId;
+      } else if (obsId != id) {
+        id = -1; // (not expected: a track is built from the observations of one point_id)
+        break;
+      }
+    }
+    out.push_back(id);
+  }
+  return out;
+}
+
+std::vector<SingleSessionAdapter::VisualObservation> SingleSessionAdapter::visualObservations() const {
+  // (the loop of addVisualFactors without adding anything)
+  std::vector<VisualObservation> out;
+  for (size_t ptVarIndex = 0; ptVarIndex < pointTrackObservations_.size(); ptVarIndex++) {
+    for (const auto& obsIndex : pointTrackObservations_[ptVarIndex]) {
+      const auto& procObs = fData_.trackingObservations[obsIndex];
+      VisualObservation o;
+      o.track = static_cast<int64_t>(ptVarIndex);
+      o.rig = findOrDie(matcher_.timestampToRigIndex, procObs.captureTimestampUs);
+      o.camera = static_cast<int>(procObs.cameraIndex);
+      o.pixel = procObs.projectionBaseRes.cast<double>();
+      o.sqrtH = procObs.sqrtH_BaseRes.cast<double>();
+      if (visualRowWeightBelow_ >= 0 && o.pixel.y() > visualRowWeightBelow_) {
+        if (visualRowWeight_ <= 0) {
+          if (!isControlPointVar(ptVarIndex)) {
+            continue;
+          }
+        } else {
+          o.sqrtH *= std::sqrt(visualRowWeight_);
+        }
+      }
+      double w = 1.0, sigma = 1.0, lossScale = 1.0;
+      visualKindValues(obsIndex, ptVarIndex, o.camera, w, sigma, lossScale);
+      if (sigma != 1.0) {
+        o.sqrtH /= sigma;
+      }
+      o.kind = plsKinds_.empty() || obsIndex >= plsKinds_.size() ? -1 : int(plsKinds_[obsIndex]);
+      o.loss = visualLossOf(procObs.pointId, w, lossScale);
+      out.push_back(o);
     }
   }
   return out;

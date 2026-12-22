@@ -7,6 +7,7 @@ add_library(ark_problem
     Histograms.h
     LoopBundle.h
     PointRefinement.h
+    Sensitivity.h
     SingleSessionProblem.h
     Types.h
     VisualFactorRelative.h
@@ -18,7 +19,9 @@ add_library(ark_problem
     PointRefinement.cpp
     PriorFactor.cpp
     RandomWalkFactor.cpp
+    Sensitivity.cpp
     SingleSessionProblem.cpp
+    ThermalGroupFactors.cpp
     VisualFactor.cpp
 )
 set_property(TARGET ark_problem PROPERTY POSITION_INDEPENDENT_CODE ON)

@@ -48,6 +48,14 @@ knots (`--scale-knot-rw-std`, 0.001-0.003 per minute). The IMU alone knows the s
 With `--scale-knot-iterations 0` the knots stay in for the whole optimization and are written to
 `scale_knots.csv` (a diagnostic).
 
+**Second IMU** (since 2026-12-04; before, its factor ignored the knots and used the gravity variable): its factor
+(`SecondaryImuInertialFactorScaleKnots`, `viba/problem/InertialFactor.cpp`) has the same knots, the same nominal
+gravity and the same on/off switch. Its pose and velocity are derived from the body IMU's with the extrinsics; the
+extrinsics are metric (straightening leaves them alone) while the trajectory variables are the metric ones times $s$,
+so the lever arm $t$ enters as $s\,t$: $p_2 = p_1 + s\,R_{w,b}\,t$, $v_2 = v_1 + s\,R_{w,b}(\omega \times t)$. A metric
+motion of both IMUs whose trajectory is multiplied by $s$ then gives both factors, with the knots at $s$, the error
+of the metric motion times $s$ (velocity and position rows; test `TestSecondaryImuKnots`, ScaleExactness).
+
 ## Results
 
 R_11_5cp, 10 iterations in all, scale error left (% rms) / distance to the reference:

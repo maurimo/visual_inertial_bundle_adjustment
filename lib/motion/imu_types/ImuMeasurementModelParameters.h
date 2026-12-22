@@ -58,6 +58,19 @@ struct ImuMeasurementModelParameters {
   double dtReferenceAccelSec;
   double dtReferenceGyroSec;
 
+  // Extended model (branch imu_model_ext, backported from RustyCraft src/imu_types; all zero by
+  // default, i.e. the linear model above):
+  // gyro g-sensitivity: w_compensated -= gyroGSensitivity * a_raw [(rad/s) / (m/s^2)]
+  Eigen::Matrix3d gyroGSensitivity;
+  // accelerometer axes offsets (size effect): columns = position of the y and of the z accel axis
+  // relative to the x one [m]; the centripetal + tangential acceleration at those points is removed
+  Eigen::Matrix<double, 3, 2> accelAxesOffsetM;
+  // non-linearity: column k holds the per-axis coefficients of raw^(k+2) (k = 0: x^2, k = 1: x^3),
+  // linearized = raw + sum_k c_k .* raw^(k+2), before scale and non-orthogonality
+  static constexpr int kMaxNonLinearityOrds = 2;
+  Eigen::Matrix<double, 3, kMaxNonLinearityOrds> gyroNonLinearity;
+  Eigen::Matrix<double, 3, kMaxNonLinearityOrds> accelNonLinearity;
+
   ImuMeasurementModelParameters() {
     reset();
   }
@@ -82,6 +95,15 @@ struct ImuMeasurementModelParameters {
 
     dtReferenceAccelSec = 0.0;
     dtReferenceGyroSec = 0.0;
+    gyroGSensitivity.setZero();
+    accelAxesOffsetM.setZero();
+    gyroNonLinearity.setZero();
+    accelNonLinearity.setZero();
+  }
+
+  bool hasExtendedModel() const {
+    return !gyroGSensitivity.isZero(0) || !accelAxesOffsetM.isZero(0) ||
+        !gyroNonLinearity.isZero(0) || !accelNonLinearity.isZero(0);
   }
 
   inline void getCompensatedImuMeasurement(
@@ -92,11 +114,43 @@ struct ImuMeasurementModelParameters {
     const Eigen::Matrix3d accelScaleInv = getAccelScaleMat().inverse();
     const Eigen::Matrix3d gyroScaleInv = getGyroScaleMat().inverse();
 
-    // compensated gyro first
+    if (!hasExtendedModel()) {
+      // compensated gyro first
+      compensatedGyroRadSec.noalias() =
+          gyroScaleInv * uncompensatedGyroRadSec.averageSignal - gyroBiasRadSec;
+      compensatedAccelMSec2.noalias() =
+          accelScaleInv * uncompensatedAccelMSec2.averageSignal - accelBiasMSec2;
+      return;
+    }
+
+    // extended model (as RustyCraft's get_compensated_imu_measurement, without g2-sensitivity)
+    const Eigen::Vector3d& rawGyro = uncompensatedGyroRadSec.averageSignal;
+    const Eigen::Vector3d& rawAccel = uncompensatedAccelMSec2.averageSignal;
+    Eigen::Vector3d gyroLinear = rawGyro, accelLinear = rawAccel;
+    Eigen::Vector3d gyroPower = rawGyro.cwiseProduct(rawGyro);
+    Eigen::Vector3d accelPower = rawAccel.cwiseProduct(rawAccel);
+    for (int k = 0; k < kMaxNonLinearityOrds; k++) {
+      gyroLinear += gyroNonLinearity.col(k).cwiseProduct(gyroPower);
+      accelLinear += accelNonLinearity.col(k).cwiseProduct(accelPower);
+      gyroPower = gyroPower.cwiseProduct(rawGyro);
+      accelPower = accelPower.cwiseProduct(rawAccel);
+    }
+
     compensatedGyroRadSec.noalias() =
-        gyroScaleInv * uncompensatedGyroRadSec.averageSignal - gyroBiasRadSec;
-    compensatedAccelMSec2.noalias() =
-        accelScaleInv * uncompensatedAccelMSec2.averageSignal - accelBiasMSec2;
+        gyroScaleInv * gyroLinear - gyroGSensitivity * rawAccel - gyroBiasRadSec;
+
+    Eigen::Vector3d tempAccel = accelLinear;
+    if (!accelAxesOffsetM.isZero(0)) {
+      const Eigen::Matrix3d omegaHat = Sophus::SO3d::hat(compensatedGyroRadSec);
+      // the raw angular acceleration, as an approximation
+      const Eigen::Matrix3d omegaMatrix =
+          omegaHat * omegaHat + Sophus::SO3d::hat(uncompensatedGyroRadSec.rate);
+      const Eigen::Vector3d v0 = omegaMatrix * accelAxesOffsetM.col(0);
+      const Eigen::Vector3d v1 = omegaMatrix * accelAxesOffsetM.col(1);
+      tempAccel[1] -= accelScaleVec[1] * accelNonorth.row(1).dot(v0);
+      tempAccel[2] -= accelScaleVec[2] * accelNonorth.row(2).dot(v1);
+    }
+    compensatedAccelMSec2.noalias() = accelScaleInv * tempAccel - accelBiasMSec2;
   }
 
   /// Set the distortion matrices. accelScaleMat must be upper triangular.

@@ -98,6 +98,68 @@ LoopClosureResult runLoopClosure(
   const int nRigs = int(rigs.size());
   auto pos = [&](int i) -> Vec3 { return rigs[i].T_world_body.translation(); };
 
+  // segment breaks and function edges on the key rigs
+  std::map<int64_t, int> rigOfIndex;
+  for (int i = 0; i < nRigs; i++) {
+    rigOfIndex[rigs[i].rigIndex] = i;
+  }
+  struct Brk {
+    int ia, id;
+    Mat<4, 4> C; // covariance (x, y, z, psi)
+    const SegmentBreakEdge* e;
+  };
+  std::vector<Brk> brks;
+  for (const auto& b : s.breaks) {
+    const auto ia = rigOfIndex.find(b.rigA), id = rigOfIndex.find(b.rigD);
+    if (ia == rigOfIndex.end() || id == rigOfIndex.end() || id->second != ia->second + 1) {
+      res.message = fmt::format(
+          "segment break between rigs {} and {}: not two consecutive key rigs", b.rigA, b.rigD);
+      return res;
+    }
+    const Mat<4, 4> I = b.sqrtInfo.transpose() * b.sqrtInfo;
+    brks.push_back({ia->second, id->second, I.inverse(), &b});
+  }
+  struct Fed {
+    int ia, ib;
+    const PoseFunctionEdge* e;
+  };
+  std::vector<Fed> feds;
+  for (const auto& f : s.functionEdges) {
+    const auto ia = rigOfIndex.find(f.rigA), ib = rigOfIndex.find(f.rigB);
+    if (ia == rigOfIndex.end() || ib == rigOfIndex.end() || ia->second == ib->second || !f.residual ||
+        (f.dim != 1 && f.dim != 3)) {
+      res.message = fmt::format("edge {}: key rigs {} / {} not found (or the same), or no residual", f.label, f.rigA, f.rigB);
+      return res;
+    }
+    feds.push_back({ia->second, ib->second, &f});
+  }
+  // what the breaks between rigs a < b leave uncertain: horizontal position variance of b against a
+  // (C_xx + C_yy + C_psipsi |p_b - p_kd|^2 per break) and heading variance
+  auto acrossBreaks = [&](int a, int b, double& varH, double& varPsi) {
+    varH = varPsi = 0.0;
+    for (const auto& k : brks) {
+      if (a <= k.ia && k.id <= b) {
+        const double lever = (pos(b) - pos(k.id)).head<2>().squaredNorm();
+        varH += k.C(0, 0) + k.C(1, 1) + k.C(3, 3) * lever;
+        varPsi += k.C(3, 3);
+      }
+    }
+  };
+  for (const auto& k : brks) {
+    say(fmt::format(
+        "segment break: key rigs {} and {} ({:.1f} s apart), junction sd x {:.3f} m, y {:.3f} m, z {:.3f} m, "
+        "heading {:.4f} deg: a junction edge in place of the odometry edge; candidates across it searched "
+        "and gated with its uncertainty ({} sds)",
+        rigs[k.ia].rigIndex,
+        rigs[k.id].rigIndex,
+        (rigs[k.id].timestampUs - rigs[k.ia].timestampUs) * 1e-6,
+        std::sqrt(k.C(0, 0)),
+        std::sqrt(k.C(1, 1)),
+        std::sqrt(k.C(2, 2)),
+        std::sqrt(k.C(3, 3)) * 180.0 / M_PI,
+        s.breakGateSigmas));
+  }
+
   // key rigs with images in the match source
   const std::vector<int64_t> srcTimes = matchSource.imageTimesUs();
   std::vector<int64_t> rigSrcTime(nRigs, -1);
@@ -123,8 +185,41 @@ LoopClosureResult runLoopClosure(
         matchableRig.push_back(i);
       }
     }
+    // support of a key rig: the largest number of correspondences on one camera combination to an earlier
+    // partner more than candidateMinGapSec before and within candidateRadiusM (--lc-grid-by-support)
+    auto support = [&](int i) {
+      size_t best = 0;
+      for (const int64_t tA : matchSource.partnersBefore(rigSrcTime[i])) {
+        const auto it = srcTimeToRig.find(tA);
+        if (it == srcTimeToRig.end()) {
+          continue;
+        }
+        const int a = it->second;
+        if ((rigs[i].timestampUs - rigs[a].timestampUs) * 1e-6 <= s.candidateMinGapSec ||
+            (pos(a) - pos(i)).norm() >= s.candidateRadiusM) {
+          continue;
+        }
+        for (const ImageMatches& m : matchSource.matches(tA, rigSrcTime[i])) {
+          best = std::max(best, m.pxA.size());
+        }
+      }
+      return best;
+    };
     for (int64_t t = t0; spacing > 0 && t <= t1; t += spacing) {
-      const int k = nearestWithin(matchable, t, spacing / 2);
+      int k = nearestWithin(matchable, t, spacing / 2);
+      if (s.gridBySupport && k >= 0) {
+        size_t bestSupport = support(matchableRig[k]);
+        for (size_t j = 0; j < matchable.size(); j++) {
+          if (matchable[j] < t - spacing / 2 || matchable[j] >= t + spacing / 2) {
+            continue;
+          }
+          const size_t sj = support(matchableRig[j]);
+          if (sj > bestSupport) {
+            bestSupport = sj;
+            k = int(j);
+          }
+        }
+      }
       if (k >= 0 && (grid.empty() || grid.back() != matchableRig[k])) {
         grid.push_back(matchableRig[k]);
       }
@@ -160,7 +255,9 @@ LoopClosureResult runLoopClosure(
       // the relative rotation of the two cameras on the open-loop trajectory as the prior
       RansacSettings rs = s.ransac;
       rs.useRotationPrior = s.useRotationPrior;
-      rs.maxPriorAngleRad = s.maxRotationPriorDeg * M_PI / 180.0;
+      double varH = 0.0, varPsi = 0.0;
+      acrossBreaks(a, b, varH, varPsi);
+      rs.maxPriorAngleRad = s.maxRotationPriorDeg * M_PI / 180.0 + s.breakGateSigmas * std::sqrt(varPsi);
       const SE3 T_ba = camsB[m.camB].T_cam_body * rigs[b].T_world_body.inverse() *
           rigs[a].T_world_body * camsA[m.camA].T_cam_body.inverse();
       rs.rotationPrior = T_ba.so3().matrix();
@@ -194,6 +291,7 @@ LoopClosureResult runLoopClosure(
 
   // candidates and verified pairs
   std::vector<std::pair<int, int>> pairRigs; // (a, b) rig indices
+  int numAcross = 0;
   for (const int b : grid) {
     std::vector<std::pair<double, int>> cand;
     for (const int64_t tA : matchSource.partnersBefore(rigSrcTime[b])) {
@@ -203,9 +301,13 @@ LoopClosureResult runLoopClosure(
       }
       const int a = it->second;
       const double dist = (pos(a) - pos(b)).norm();
+      double varH = 0.0, varPsi = 0.0;
+      acrossBreaks(a, b, varH, varPsi);
       if ((rigs[b].timestampUs - rigs[a].timestampUs) * 1e-6 > s.candidateMinGapSec &&
-          dist < s.candidateRadiusM) {
-        cand.emplace_back(dist, a);
+          dist < s.candidateRadiusM + s.breakGateSigmas * std::sqrt(varH)) {
+        // (across a break: nearest first by the distance in units of the radius it got)
+        cand.emplace_back(dist * s.candidateRadiusM / (s.candidateRadiusM + s.breakGateSigmas * std::sqrt(varH)), a);
+        numAcross += varH > 0.0;
       }
     }
     std::sort(cand.begin(), cand.end());
@@ -232,11 +334,19 @@ LoopClosureResult runLoopClosure(
     }
   }
   res.numVerified = int(res.pairs.size());
+  int verifiedAcross = 0;
+  for (const auto& [a, b] : pairRigs) {
+    double varH = 0.0, varPsi = 0.0;
+    acrossBreaks(a, b, varH, varPsi);
+    verifiedAcross += varH > 0.0;
+  }
   say(fmt::format(
-      "{} LC-KRs on the grid, {} pose-prior candidates, {} verified pairs",
+      "{} LC-KRs on the grid, {} pose-prior candidates, {} verified pairs{}",
       res.numGrid,
       res.numCandidates,
-      res.numVerified));
+      res.numVerified,
+      brks.empty() ? std::string()
+                   : fmt::format(" ({} candidates and {} verified pairs across segment breaks)", numAcross, verifiedAcross)));
   if (res.pairs.empty()) {
     res.ok = true;
     res.message = "no verified loop pair";
@@ -248,6 +358,14 @@ LoopClosureResult runLoopClosure(
   for (const auto& [a, b] : pairRigs) {
     nodeSet.insert(a);
     nodeSet.insert(b);
+  }
+  for (const auto& k : brks) { // (so that the edge ka -> kd is the junction alone)
+    nodeSet.insert(k.ia);
+    nodeSet.insert(k.id);
+  }
+  for (const auto& f : feds) {
+    nodeSet.insert(f.ia);
+    nodeSet.insert(f.ib);
   }
   res.nodeRig.assign(nodeSet.begin(), nodeSet.end());
   std::map<int, int> rigToNode;
@@ -271,10 +389,21 @@ LoopClosureResult runLoopClosure(
   struct Odo {
     int i, j;
     OdometryNoiseModel::Sigmas sig;
+    int brk = -1; // a segment break: the junction edge instead
   };
   std::vector<Odo> odo;
   for (int n = 0; n + 1 < nNodes; n++) {
     const int a = res.nodeRig[n], b = res.nodeRig[n + 1];
+    int brk = -1;
+    for (size_t k = 0; k < brks.size(); k++) {
+      if (brks[k].ia == a && brks[k].id == b) {
+        brk = int(k);
+      }
+    }
+    if (brk >= 0) {
+      odo.push_back({n, n + 1, OdometryNoiseModel::Sigmas{}, brk});
+      continue;
+    }
     double dist = 0.0;
     for (int r = a; r < b; r++) {
       dist += (pos(r + 1) - pos(r)).norm();
@@ -297,6 +426,24 @@ LoopClosureResult runLoopClosure(
     layout.knotTimeSec =
         s.knotTimesSec.size() >= 2 ? s.knotTimesSec : uniformKnotTimes(lengthSec, s.knotSec);
     layout.knotTimeSec.back() = std::max(layout.knotTimeSec.back(), lengthSec);
+    // a segment break: knot boundaries at ka and kd, none between them, and that interval's knot
+    // without the prior (the junction edge constrains the jump it carries)
+    for (const auto& k : brks) {
+      const double tA = (rigs[k.ia].timestampUs - rigs.front().timestampUs) * 1e-6;
+      const double tD = (rigs[k.id].timestampUs - rigs.front().timestampUs) * 1e-6;
+      auto& kt = layout.knotTimeSec;
+      kt.erase(std::remove_if(kt.begin(), kt.end(), [&](double t) { return t > tA && t < tD; }), kt.end());
+      for (const double t : {tA, tD}) {
+        if (std::find(kt.begin(), kt.end(), t) == kt.end()) {
+          kt.insert(std::upper_bound(kt.begin(), kt.end(), t), t);
+        }
+      }
+    }
+    for (const auto& k : brks) {
+      const double tA = (rigs[k.ia].timestampUs - rigs.front().timestampUs) * 1e-6;
+      const auto& kt = layout.knotTimeSec;
+      layout.knotsWithoutPrior.push_back(int(std::find(kt.begin(), kt.end(), tA) - kt.begin()));
+    }
     layout.nodeRig = res.nodeRig;
     layout.rateSigma = s.knotRateSigma;
     layout.velSigma = s.knotVelSigma;
@@ -313,11 +460,47 @@ LoopClosureResult runLoopClosure(
     return out;
   };
 
+  std::map<int, int> nodeOf; // rig -> node
+  for (int n = 0; n < nNodes; n++) {
+    nodeOf[res.nodeRig[n]] = n;
+  }
+  // the odometry (and junction) edges and the function edges
+  auto addChain = [&](PoseGraph& g) {
+    for (const auto& e : odo) {
+      if (e.brk >= 0) {
+        const auto& b = *brks[e.brk].e;
+        g.addJunction(e.i, e.j, b.sqrtInfo, b.e0, b.yawA);
+      } else {
+        g.addOdometry(e.i, e.j, e.sig.yaw, e.sig.pos);
+      }
+    }
+    for (const auto& f : feds) {
+      g.addPoseFunctionEdge(nodeOf.at(f.ia), nodeOf.at(f.ib), f.e->dim, f.e->residual, f.e->huber);
+    }
+  };
+  // the junctions' raw errors and the function edges' whitened norms on a graph's current states
+  auto report = [&](const PoseGraph& g, const char* when) {
+    for (const auto& k : brks) {
+      const int i = nodeOf.at(k.ia), j = nodeOf.at(k.id);
+      const JunctionEdgeFactor f(
+          pos(k.id) - pos(k.ia), Mat<4, 4>::Identity(), k.e->e0, k.e->yawA);
+      const Vec4 e = f(g.nodeState(i), g.nodeState(j), small_thing::NullRef(), small_thing::NullRef());
+      const Vec4 w = k.e->sqrtInfo * e;
+      say(fmt::format(
+          "segment break {} -> {} [{}]: junction error x {:+.3f} m, y {:+.3f} m, z {:+.3f} m, heading "
+          "{:+.4f} deg (whitened norm {:.3f})",
+          rigs[k.ia].rigIndex, rigs[k.id].rigIndex, when, e[0], e[1], e[2], e[3] * 180.0 / M_PI, w.norm()));
+    }
+    for (const auto& f : feds) {
+      const VecX r = f.e->residual(g.T_world_body(nodeOf.at(f.ia)), g.T_world_body(nodeOf.at(f.ib)));
+      say(fmt::format("edge {} [{}]: whitened residual norm {:.4f}", f.e->label, when, r.norm()));
+    }
+  };
+
   // 2. stage 1
   auto g1 = makeGraph();
-  for (const auto& e : odo) {
-    g1->addOdometry(e.i, e.j, e.sig.yaw, e.sig.pos);
-  }
+  addChain(*g1);
+  report(*g1, "start");
   for (const auto& p : res.pairs) {
     const double kr = s.fitInflation * p.sigmaRotationRad, kd = s.fitInflation * p.sigmaDirectionRad;
     g1->addLoopEdge(
@@ -336,6 +519,7 @@ LoopClosureResult runLoopClosure(
     accepted1 += g1->groupWeight(g) > 0.0;
   }
   say(fmt::format("stage 1: {} of {} pairs accepted", accepted1, res.pairs.size()));
+  report(*g1, "after stage 1");
   std::vector<Vec4> finalStates = res.stage1;
   const PoseGraph* finalGraph = g1.get();
 
@@ -354,9 +538,7 @@ LoopClosureResult runLoopClosure(
       }
       g2->setStart(yaw, p);
     }
-    for (const auto& e : odo) {
-      g2->addOdometry(e.i, e.j, e.sig.yaw, e.sig.pos);
-    }
+    addChain(*g2);
     std::vector<int> pairOfGroup;
     res.weights2.assign(res.pairs.size(), -1.0);
     for (size_t k = 0; k < res.pairs.size(); k++) {
@@ -396,6 +578,7 @@ LoopClosureResult runLoopClosure(
     }
     say(fmt::format(
         "stage 2: {} points, {} of {} pairs accepted", res.numPoints, accepted2, g2->numGroups()));
+    report(*g2, "after stage 2");
     finalStates = res.stage2;
     finalGraph = g2.get();
   }

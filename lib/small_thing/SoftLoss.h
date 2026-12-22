@@ -175,6 +175,87 @@ struct HuberLossWithCutoff : Loss {
   }
 };
 
+// Huber with cutoff (default, identical arithmetic) or, when cauchy is set, a Cauchy loss of scale
+// cauchyScale (b log(1 + s / b), b = scale^2, no cutoff). The members a / k2 of the Huber part stay
+// readable for code that copies the reprojection loss.
+// weight (diagnostic: the finite differences of --sensitivity-fd, docs/sensitivity.md) multiplies the
+// loss and its derivatives; at 1 (always, outside that diagnostic) the arithmetic is the one without it.
+struct HuberCutoffOrCauchyLoss : HuberLossWithCutoff {
+  bool cauchy = false;
+  double cb = 1.0, cc = 1.0;
+  double weight = 1.0;
+  explicit HuberCutoffOrCauchyLoss(double a, double k) : HuberLossWithCutoff(a, k) {}
+
+  void setCauchy(double scale) {
+    BASPACHO_CHECK_GT(scale, 0.0);
+    cauchy = true;
+    cb = scale * scale;
+    cc = 1.0 / cb;
+  }
+
+  inline double val(double s) const {
+    if (weight != 1.0) {
+      return weight * valUnit(s);
+    }
+    return valUnit(s);
+  }
+
+  inline double der(double s) const {
+    if (weight != 1.0) {
+      return weight * derUnit(s);
+    }
+    return derUnit(s);
+  }
+
+  inline std::pair<double, double> jet2(double s) const {
+    if (weight != 1.0) {
+      const auto [v, d] = jet2Unit(s);
+      return {weight * v, weight * d};
+    }
+    return jet2Unit(s);
+  }
+
+  inline std::tuple<double, double, double> jet3(double s) const {
+    if (weight != 1.0) {
+      const auto [v, d, d2] = jet3Unit(s);
+      return {weight * v, weight * d, weight * d2};
+    }
+    return jet3Unit(s);
+  }
+
+ private:
+  inline double valUnit(double s) const {
+    if (cauchy) {
+      return cb * std::log(1.0 + s * cc);
+    }
+    return HuberLossWithCutoff::val(s);
+  }
+
+  inline double derUnit(double s) const {
+    if (cauchy) {
+      return 1.0 / (1.0 + s * cc);
+    }
+    return HuberLossWithCutoff::der(s);
+  }
+
+  inline std::pair<double, double> jet2Unit(double s) const {
+    if (cauchy) {
+      const double sum = 1.0 + s * cc;
+      return {cb * std::log(sum), 1.0 / sum};
+    }
+    return HuberLossWithCutoff::jet2(s);
+  }
+
+  inline std::tuple<double, double, double> jet3Unit(double s) const {
+    if (cauchy) {
+      const double sum = 1.0 + s * cc;
+      const double inv = 1.0 / sum;
+      return {cb * std::log(sum), inv, -cc * (inv * inv)};
+    }
+    return HuberLossWithCutoff::jet3(s);
+  }
+};
+
 struct CauchyLoss : Loss {
   double b, c;
   explicit CauchyLoss(double a) : b(a * a), c(1 / b) {}

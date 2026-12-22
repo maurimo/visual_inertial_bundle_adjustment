@@ -53,6 +53,9 @@ struct LoopTrackObs {
   int64_t tUs = 0;
   int cam = 0;
   Vec2 px = Vec2::Zero();
+  // (1220lc) the row's own isotropic sqrtH, from an optional 7th column (sqrt_h) of the tracks file; 0: none.
+  // Used only with --lc-ba-row-weights
+  double sqrtH = 0.0;
 };
 
 class CsvMatchSource : public MatchSource {

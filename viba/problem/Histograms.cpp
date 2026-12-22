@@ -58,6 +58,10 @@ void Histograms::show() const {
   std::vector<small_thing::FactorStoreBase*> allCamIntrFCFactors;
   small_thing::FactorStoreBase* imuExtrFCFactors = nullptr;
   small_thing::FactorStoreBase* camExtrFCFactors = nullptr;
+  small_thing::FactorStoreBase* controlPointFactors = nullptr;
+  // focal-length coupling of the two SLAM cameras (--cam-focal-couple-std / -rw-std)
+  std::vector<small_thing::FactorStoreBase*> camFocalCoupleFCFactors;
+  std::vector<small_thing::FactorStoreBase*> camFocalCoupleRWFactors;
 
   // `opt.factorStores` are opaque classes (`FactorStoreBase`) containing an instance of
   // `FactorStore<...>`, which can give us a prettified `typeid(F).name()` where F is the function
@@ -113,6 +117,18 @@ void Histograms::show() const {
         name.find("visual_inertial_ba::SingleSessionProblem::addCamExtrinsicsPrior(") !=
         std::string::npos) {
       camExtrFCFactors = factorStore.get();
+    } else if (
+        name.find("visual_inertial_ba::SingleSessionProblem::addControlPointPrior(") !=
+        std::string::npos) {
+      controlPointFactors = factorStore.get();
+    } else if (
+        name.find("visual_inertial_ba::SingleSessionProblem::addCamFocalCouplePrior(") !=
+        std::string::npos) {
+      camFocalCoupleFCFactors.push_back(factorStore.get());
+    } else if (
+        name.find("visual_inertial_ba::SingleSessionProblem::addCamFocalCoupleRWFactor(") !=
+        std::string::npos) {
+      camFocalCoupleRWFactors.push_back(factorStore.get());
     }
   }
 
@@ -126,7 +142,12 @@ void Histograms::show() const {
 
   if (showRandomWalks) {
     showHistogramsCalib(
-        false, imuCalibRWFactors, allCamIntrRWFactors, imuExtrRWFactors, camExtrRWFactors);
+        false,
+        imuCalibRWFactors,
+        allCamIntrRWFactors,
+        imuExtrRWFactors,
+        camExtrRWFactors,
+        camFocalCoupleRWFactors);
   }
 
   if (showOmegaPriors) {
@@ -135,8 +156,36 @@ void Histograms::show() const {
 
   if (showFactoryCalibPriors) {
     showHistogramsCalib(
-        true, imuCalibFCFactors, allCamIntrFCFactors, imuExtrFCFactors, camExtrFCFactors);
+        true,
+        imuCalibFCFactors,
+        allCamIntrFCFactors,
+        imuExtrFCFactors,
+        camExtrFCFactors,
+        camFocalCoupleFCFactors);
   }
+
+  if (controlPointFactors && showControlPoints) {
+    showHistogramsControlPoints(controlPointFactors);
+  }
+}
+
+// control points (--control-points): whitened error norm |(p - x) / sigma| of each prior
+void Histograms::showHistogramsControlPoints(small_thing::FactorStoreBase* factors) const {
+  Histogram hist(0.0, 4.0, 8);
+  double cost = 0.0;
+  for (int64_t count = factors->numCosts(), i = 0; i < count; i++) {
+    hist.stat(std::sqrt(factors->covWeightedSquaredError(i) * 2.0));
+    cost += factors->singleCost(i).value();
+  }
+  const Color col = controlPoints.groupCol(0);
+  XR_LOGI(
+      "{}control-point priors\n"
+      "cost contrib: {:.3e}, n. factors: {}  -~oOo~-  histogram (|whitened error| = |(p - x) / sigma|):\n{}{}",
+      startCol(col),
+      cost,
+      factors->numCosts(),
+      hist.show({.precision = 1}),
+      endCol(col));
 }
 
 void Histograms::showHistogramsOmegaPriors(
@@ -449,7 +498,8 @@ void Histograms::showHistogramsCalib(
     small_thing::FactorStoreBase* imuCalibRWFactors,
     std::vector<small_thing::FactorStoreBase*> allCamIntrRWFactors,
     small_thing::FactorStoreBase* imuExtrRWFactors,
-    small_thing::FactorStoreBase* camExtrRWFactors) const {
+    small_thing::FactorStoreBase* camExtrRWFactors,
+    std::vector<small_thing::FactorStoreBase*> camFocalCoupleFactors) const {
   struct Item {
     std::vector<small_thing::FactorStoreBase*> allFactors;
     std::vector<FactorRefToGroupIndex> factorToGroups;
@@ -474,6 +524,11 @@ void Histograms::showHistogramsCalib(
        .factorToGroups = {rwCamExtr.factorToGroup},
        .label = "Cam extrinsics",
        .setting = isFactoryCalibPriors ? fpCamExtr : rwCamExtr},
+      // (empty unless --cam-focal-couple-std / --cam-focal-couple-rw-std: then skipped below)
+      {.allFactors = camFocalCoupleFactors,
+       .factorToGroups = std::vector<FactorRefToGroupIndex>(camFocalCoupleFactors.size()),
+       .label = "Cam focal-length coupling",
+       .setting = isFactoryCalibPriors ? fpCamIntr : rwCamIntr},
   };
   if (showAggregateCalibFactors) {
     Item it = {.label = "aggregate", .setting = isFactoryCalibPriors ? fpImuCalib : rwImuCalib};

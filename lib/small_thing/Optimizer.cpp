@@ -1059,6 +1059,23 @@ Optimizer::Summary Optimizer::optimize(const Settings& settings) {
     } while (0);
 
     step *= -1.0;
+    if (!step.allFinite() || !std::isfinite(modelCostReduction)) {
+      // a non-finite step (eg from the solver on a degenerate system) is rejected like a failed
+      // step: the variables are not touched, the damping goes up and the iteration is retried
+      lastTroubledIteration = iterationNum;
+      iterationNum++;
+      damping *= std::max(settings.dampingAdjustOnFail, 10.0);
+      if (settings.log) {
+        std::stringstream ss;
+        ss << " :-S non-finite step rejected (iteration " << iterationNum << "), damping -> "
+           << damping;
+        settings.log(ss.str());
+      }
+      if (damping > settings.dampingMax || iterationNum >= settings.maxNumIterations) {
+        break;
+      }
+      continue;
+    }
     double gradNorm = grad.norm();
     double stepNorm = step.norm();
 

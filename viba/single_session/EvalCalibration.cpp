@@ -120,7 +120,9 @@ void SingleSessionAdapter::compareCalibrationVsFactory(
     auto [rigIndex, imuIndex] = rigIndexImuIndex;
     const auto& gtT_Imu_BodyImu = fData_.factoryCalibration.calib
                                       .T_Imu_BodyImu[matcher_.slamImuIndexToFactoryCalib[imuIndex]];
-    SE3 errAtImu = prob_.T_Imu_BodyImu_at(varIndex).var.value * gtT_Imu_BodyImu.inverse();
+    // (the pose in the body IMU: derived for an IMU chained through a camera)
+    (void)varIndex;
+    SE3 errAtImu = prob_.T_Imu_BodyImu_value(rigIndex, imuIndex) * gtT_Imu_BodyImu.inverse();
     std::stringstream label;
     label << "Imu" << imuIndex << ".Extr.";
     allStats[label.str() + "RotDegs"].add(radiansToDegrees(errAtImu.so3().log().norm()));

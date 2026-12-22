@@ -34,28 +34,42 @@ constexpr const char* kOpenLoopTrajectory = "open_loop_trajectory.csv";
 constexpr const char* kImuNoise = "imu_noise.json"; // optional
 
 // Sets the fields present in the json object, eg {"accel_sample_variance": 1.5e-3, ...}
-// (scalars are applied to all three axes).
+// (a scalar is applied to all the field's components, an array must have the field's length:
+// 3 for the per-axis fields and accel_nonorth_turnon_std, 6 for gyro_nonorth_turnon_std).
 static void applyImuNoiseOverrides(const nlohmann::json& j, ImuNoiseModelParameters& noise) {
-  const std::map<std::string, Eigen::Vector3d*> vec3Fields = {
-      {"accel_sample_variance", &noise.accelSampleVarianceM2Sec4},
-      {"gyro_sample_variance", &noise.gyroSampleVarianceRad2Sec2},
-      {"accel_bias_random_walk_variance_per_sec", &noise.accelBiasRandomWalkVarM2Sec4PerSec},
-      {"gyro_bias_random_walk_variance_per_sec", &noise.gyroBiasRandomWalkVarRad2Sec2PerSec},
-      {"accel_bias_turnon_std", &noise.accelBiasTurnonStdMSec2},
-      {"gyro_bias_turnon_std", &noise.gyroBiasTurnonStdRadSec},
-      {"accel_scale_turnon_std", &noise.accelScaleTurnonStd},
-      {"gyro_scale_turnon_std", &noise.gyroScaleTurnonStd},
+  struct Field {
+    double* data;
+    size_t size;
+  };
+  auto field = [](auto& v) { return Field{v.data(), (size_t)v.size()}; };
+  const std::map<std::string, Field> fields = {
+      {"accel_sample_variance", field(noise.accelSampleVarianceM2Sec4)},
+      {"gyro_sample_variance", field(noise.gyroSampleVarianceRad2Sec2)},
+      {"accel_bias_random_walk_variance_per_sec", field(noise.accelBiasRandomWalkVarM2Sec4PerSec)},
+      {"gyro_bias_random_walk_variance_per_sec", field(noise.gyroBiasRandomWalkVarRad2Sec2PerSec)},
+      {"accel_bias_turnon_std", field(noise.accelBiasTurnonStdMSec2)},
+      {"gyro_bias_turnon_std", field(noise.gyroBiasTurnonStdRadSec)},
+      {"accel_scale_turnon_std", field(noise.accelScaleTurnonStd)},
+      {"gyro_scale_turnon_std", field(noise.gyroScaleTurnonStd)},
+      {"accel_nonorth_turnon_std", field(noise.accelNonorthTurnonStd)},
+      {"gyro_nonorth_turnon_std", field(noise.gyroNonorthTurnonStd)},
   };
   for (const auto& [key, value] : j.items()) {
-    auto it = vec3Fields.find(key);
-    if (it == vec3Fields.end()) {
+    auto it = fields.find(key);
+    if (it == fields.end()) {
       throw std::runtime_error(fmt::format("Unknown IMU noise field: '{}'", key));
     }
+    const Field& f = it->second;
     if (value.is_array()) {
-      XR_CHECK_EQ(value.size(), 3u, "field {}", key);
-      *it->second << value[0].get<double>(), value[1].get<double>(), value[2].get<double>();
+      XR_CHECK_EQ(value.size(), f.size, "field {}", key);
+      for (size_t i = 0; i < f.size; i++) {
+        f.data[i] = value[i].get<double>();
+      }
     } else {
-      it->second->setConstant(value.get<double>());
+      const double v = value.get<double>();
+      for (size_t i = 0; i < f.size; i++) {
+        f.data[i] = v;
+      }
     }
   }
 }
@@ -274,9 +288,13 @@ void SessionData::load(
         loadedCalib.T_Cam_BodyImu.push_back(
             (slamInfo.T_bodyImu_device * camCalib.getT_Device_Camera()).inverse());
       }
-      for (const auto& imuCalib : onlineCalib.imuCalibs) {
+      for (size_t ii = 0; ii < onlineCalib.imuCalibs.size(); ii++) {
+        const auto& imuCalib = onlineCalib.imuCalibs[ii];
         ocImuLabels.push_back(imuCalib.getLabel());
         loadedCalib.imuModelParameters.push_back(fromImuCalibration(imuCalib));
+        if (ii < onlineCalib.imuExtended.size()) { // VI-BA extended IMU model terms
+          extendedImuModelFromVec(loadedCalib.imuModelParameters.back(), onlineCalib.imuExtended[ii]);
+        }
         loadedCalib.T_Imu_BodyImu.push_back(
             (slamInfo.T_bodyImu_device * imuCalib.getT_Device_Imu()).inverse());
       }

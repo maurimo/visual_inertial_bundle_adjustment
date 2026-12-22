@@ -5,7 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <preintegration/CompensateJac.h>
+#include <viba/common/Settings.h>
 #include <viba/single_session/SingleSessionAdapter.h>
+
+#include <fmt/format.h>
+#include <algorithm>
+#include <cctype>
+#include <sstream>
 
 #include <logging/Checks.h>
 #define DEFAULT_LOG_CHANNEL "ViBa::InitCalibration"
@@ -50,6 +57,14 @@ static void parseCalibOptionString(ImuCalibrationOptions& estOpts, const std::st
       estOpts.referenceImuTimeOffset = val;
     } else if (token == "gyro-accel-time-offset") {
       estOpts.gyroAccelTimeOffset = val;
+    } else if (token == "gyro-g-sensitivity") { // extended model (branch imu_model_ext)
+      estOpts.gyroGSensitivity = val;
+    } else if (token == "accel-axes-offset") {
+      estOpts.accelAxesOffset = val;
+    } else if (token == "gyro-nonlin-2" || token == "gyro-nonlin-3") {
+      estOpts.gyroNonLinearityOrds = val ? token.back() - '1' : 0;
+    } else if (token == "accel-nonlin-2" || token == "accel-nonlin-3") {
+      estOpts.accelNonLinearityOrds = val ? token.back() - '1' : 0;
     } else if (token == "all") {
       estOpts.gyroBias = estOpts.accelBias = estOpts.gyroScale = estOpts.accelScale =
           estOpts.gyroNonOrth = estOpts.accelNonOrth = estOpts.referenceImuTimeOffset =
@@ -161,7 +176,9 @@ void SingleSessionAdapter::ParamInitSettings::printImuCalibOptions() const {
   }
 }
 
-constexpr double kImuCalibGroupTimeLengthSec = 5.0;
+// (1211k) the IMU calibration windows' length is --imu-calib-window-sec (imuCalibWindowSec_, default 5 s)
+// (1211o) the camera intrinsics and extrinsics windows' length is --cam-calib-window-sec (camCalibWindowSec_, default
+// 5 s); the IMU extrinsics windows stay at kExtrinsicsGroupTimeLengthSec
 
 constexpr double kCameraModelGroupTimeLengthSec = 5.0;
 
@@ -172,6 +189,19 @@ std::vector<int64_t> SingleSessionAdapter::rigWindowsOfTimeLengthAtMost(double m
   const int64_t maxTimeLengthUs = int64_t(maxTimeLengthSec * 1e6);
   const auto allRigIndices = prob_.sortedRigIndices();
   std::vector<int64_t> retv;
+  if (calibWindowFixedGrid_) {
+    const int64_t t0 = prob_.inertialPose(allRigIndices[0]).timestampUs;
+    int64_t lastWindow = -1;
+    for (const auto rigIndex : allRigIndices) {
+      const int64_t w = (prob_.inertialPose(rigIndex).timestampUs - t0) / maxTimeLengthUs;
+      if (w != lastWindow) {
+        lastWindow = w;
+        retv.push_back(rigIndex);
+      }
+    }
+    retv.push_back(allRigIndices.back() + 1);
+    return retv;
+  }
   int64_t startCurrentWindow = prob_.inertialPose(allRigIndices[0]).timestampUs - maxTimeLengthUs;
   for (const auto rigIndex : allRigIndices) {
     const int64_t timestampUs = prob_.inertialPose(rigIndex).timestampUs;
@@ -234,13 +264,13 @@ void SingleSessionAdapter::initCamIntrinsics(
     return;
   }
 
-  const auto groupCalibRanges = rigWindowsOfTimeLengthAtMost(kCameraModelGroupTimeLengthSec); //
+  const auto groupCalibRanges = rigWindowsOfTimeLengthAtMost(camCalibWindowSec_); // --cam-calib-window-sec
   if (verbosity_ != Muted) {
     XR_LOGI(
-        "Loading camera intrinsics (opt {}) from online calibration data, grouped into {} windows of ~{:.01f}s",
+        "Loading camera intrinsics (opt {}) from online calibration data, grouped into {} windows of ~{}s",
         constant ? "constants" : "variables",
         groupCalibRanges.size() - 1,
-        kCameraModelGroupTimeLengthSec);
+        camCalibWindowSec_ == 5.0 ? std::string("5.0") : fmt::format("{:g}", camCalibWindowSec_));
   }
 
   // collect larget readout time for each rig
@@ -315,7 +345,7 @@ void SingleSessionAdapter::initRollingShutterData(
     const int calibStateIndex = matcher_.rigIndexToCalibStateIndex[j];
     const int64_t timestampUs = fData_.onlineCalibration.calibs[calibStateIndex].timestamp_us;
     int64_t intervalHalfSizeUs = kTimestampSlackMs * 1e3 + roTimeSec * 0.5e6;
-    if (plsOn_ && !imu0Measurements.empty() && roTimeSec <= plsTimeSpanSec()) {
+    if (plsOn_ && !imu0Measurements.empty()) {
       // The interval is this long for the parasitic light row time only. Near the ends of the
       // recording the inertial samples may not cover it: take what there is, or leave the rig
       // without motion data (its observations then get no model time). The margin is for the
@@ -326,9 +356,16 @@ void SingleSessionAdapter::initRollingShutterData(
                                       imu0Measurements.back().timestampNs / 1000 - timestampUs) -
           kMarginUs;
       if (availableUs < intervalHalfSizeUs) {
-        if (availableUs < plsNeededHalfIntervalUs()) {
-          continue;
+        if (roTimeSec <= plsTimeSpanSec()) {
+          if (availableUs < plsNeededHalfIntervalUs()) {
+            continue;
+          }
+        } else if (availableUs <= 0) {
+          continue; // (a rolling-shutter camera's factors then fail on this rig)
         }
+        // with a rolling-shutter time (eg --estimate-readout-time) the interval is longer than
+        // the parasitic light needs: near the ends take what the samples cover (the
+        // observations of such a rig get no model time if it is below what that needs)
         intervalHalfSizeUs = availableUs;
       }
     }
@@ -377,13 +414,13 @@ void SingleSessionAdapter::initCamExtrinsics(bool constant, bool useFactory) {
     return;
   }
 
-  const auto groupCalibRanges = rigWindowsOfTimeLengthAtMost(kExtrinsicsGroupTimeLengthSec); //
+  const auto groupCalibRanges = rigWindowsOfTimeLengthAtMost(camCalibWindowSec_); // --cam-calib-window-sec
   if (verbosity_ != Muted) {
     XR_LOGI(
-        "Loading camera extrinsics (opt {}) from online calibration data, grouped into {} windows of ~{:.01f}s",
+        "Loading camera extrinsics (opt {}) from online calibration data, grouped into {} windows of ~{}s",
         constant ? "constants" : "variables",
         groupCalibRanges.size() - 1,
-        kCameraModelGroupTimeLengthSec);
+        camCalibWindowSec_ == 5.0 ? std::string("5.0") : fmt::format("{:g}", camCalibWindowSec_));
   }
 
   for (int s = 0; s < numCameras_; s++) {
@@ -487,13 +524,13 @@ void SingleSessionAdapter::initImuCalibs(
 
   const bool anyFromFactoryCalib = argImuCalibSetToFactory.errorStateSize() > 0;
 
-  const auto groupCalibRanges = rigWindowsOfTimeLengthAtMost(kImuCalibGroupTimeLengthSec); //
+  const auto groupCalibRanges = rigWindowsOfTimeLengthAtMost(imuCalibWindowSec_); // --imu-calib-window-sec
   if (verbosity_ != Muted) {
     XR_LOGI(
-        "Loading imu calibs (opt {}) from online calibration data, grouped into {} windows of ~{:.01f}s",
+        "Loading imu calibs (opt {}) from online calibration data, grouped into {} windows of ~{}s",
         constant ? "constants" : "variables",
         groupCalibRanges.size() - 1,
-        kCameraModelGroupTimeLengthSec);
+        imuCalibWindowSec_ == 5.0 ? std::string("5.0") : fmt::format("{:g}", imuCalibWindowSec_));
   }
 
   for (int s = 0; s < numImus_; s++) {
@@ -518,6 +555,9 @@ void SingleSessionAdapter::initImuCalibs(
           const auto& factoryModelParams = fData_.factoryCalibration.calib.imuModelParameters[fIdx];
 
           selectivelySetImuCalibFields(modelParams, factoryModelParams, argImuCalibSetToFactory);
+        }
+        if (!constant) { // restricted g-sensitivity modes: start on the restricted structure
+          preintegration::projectGyroGSensitivity(modelParams, imuCalibJacobianIndices);
         }
 
         const int64_t newVarIndex = prob_.imuCalib_addNew(
@@ -553,8 +593,17 @@ void SingleSessionAdapter::initImuExtrinsics(bool constant, bool useFactory) {
     for (int s = 0; s < numImus_; s++) {
       const int fIdx = matcher_.slamImuIndexToFactoryCalib[s];
       const SE3& factoryT_Imu_BodyImu = fData_.factoryCalibration.calib.T_Imu_BodyImu[fIdx];
+      // (chained through a camera: the variable is T_Imu_Cam, at factory T_Imu_BodyImu *
+      // T_Cam_BodyImu^-1)
+      const int parentCam = prob_.imuExtrParentCam(s);
+      const SE3 factoryT_Imu_Parent = parentCam < 0
+          ? factoryT_Imu_BodyImu
+          : factoryT_Imu_BodyImu *
+              fData_.factoryCalibration.calib
+                  .T_Cam_BodyImu[matcher_.slamCamIndexToFactoryCalib[parentCam]]
+                  .inverse();
       const int newVarIndex = prob_.T_Imu_BodyImu_addNew(
-          factoryT_Imu_BodyImu,
+          factoryT_Imu_Parent,
           /* averageTimestampUs = */ 0,
           /* prevVarIndex = */ -1,
           /* sensorIndex = */ s,
@@ -579,6 +628,14 @@ void SingleSessionAdapter::initImuExtrinsics(bool constant, bool useFactory) {
   // start from 1, skipping imu0 which is taken to have trivial extrinsics
   for (int s = 1; s < numImus_; s++) {
     const int olIdx = matcher_.slamImuIndexToOnlineCalib.at(s);
+    // chained through a camera: the variable is T_Imu_Cam = T_Imu_BodyImu * T_Cam_BodyImu^-1 of
+    // the same calibration state (the camera extrinsics take theirs from the same windows, see
+    // initCamExtrinsics, so the derived T_Imu_BodyImu starts at the input value). (1211o) With
+    // --cam-calib-window-sec other than 5 the camera windows differ from these: the derived
+    // T_Imu_BodyImu then starts off the input by the input's camera-extrinsics change between the
+    // two windows' last key rigs (the chained inertial factors take any combination of windows)
+    const int parentCam = prob_.imuExtrParentCam(s);
+    const int camOlIdx = parentCam < 0 ? -1 : matcher_.slamCamIndexToOnlineCalib.at(parentCam);
 
     int64_t prevVarIndex = -1;
     for (int i = 0; i < groupCalibRanges.size() - 1; i++) {
@@ -592,8 +649,11 @@ void SingleSessionAdapter::initImuExtrinsics(bool constant, bool useFactory) {
         const int calibStateIndex = matcher_.rigIndexToCalibStateIndex[*maybeLastInProblem];
         const auto& calibState = fData_.onlineCalibration.calibs[calibStateIndex];
 
+        const SE3 T_Imu_Parent = parentCam < 0
+            ? calibState.T_Imu_BodyImu[olIdx]
+            : calibState.T_Imu_BodyImu[olIdx] * calibState.T_Cam_BodyImu[camOlIdx].inverse();
         const int64_t newVarIndex = prob_.T_Imu_BodyImu_addNew(
-            calibState.T_Imu_BodyImu[olIdx], averageTimestampUs, prevVarIndex, s, constant);
+            T_Imu_Parent, averageTimestampUs, prevVarIndex, s, constant);
         prevVarIndex = newVarIndex;
 
         for (int64_t j = start; j < end; j++) {
@@ -603,6 +663,89 @@ void SingleSessionAdapter::initImuExtrinsics(bool constant, bool useFactory) {
         }
       }
     }
+  }
+}
+
+void SingleSessionAdapter::imuExtrParentCamInit(const InitSettings& s) {
+  // an index (all digits) or a label among n sensors; -1: none
+  const auto resolve = [](const std::string& tok, int n, const auto& labelOf) -> int {
+    if (!tok.empty() && std::all_of(tok.begin(), tok.end(), [](unsigned char c) {
+          return std::isdigit(c);
+        })) {
+      const int k = std::stoi(tok);
+      return k < n ? k : -1;
+    }
+    for (int k = 0; k < n; k++) {
+      if (labelOf(k) == tok) {
+        return k;
+      }
+    }
+    return -1;
+  };
+  const auto imuLabel = [&](int k) -> std::string { return fData_.slamInfo.imuLabels[k]; };
+  const auto camLabel = [&](int k) -> std::string {
+    const int fIdx = matcher_.slamCamIndexToFactoryCalib[k];
+    return fIdx < int(fData_.factoryCalibration.cameraLabels.size())
+        ? fData_.factoryCalibration.cameraLabels[fIdx]
+        : std::string();
+  };
+
+  std::vector<int> parent(numImus_, -1);
+  std::string chained, skipped;
+  if (!s.imuExtrParentCam.empty() && s.imuExtrParentCam != "none") {
+    std::stringstream ss(s.imuExtrParentCam);
+    std::string entry;
+    while (std::getline(ss, entry, ',')) {
+      if (entry.empty()) {
+        continue;
+      }
+      const auto colon = entry.find(':');
+      XR_CHECK(
+          colon != std::string::npos,
+          "--imu-extr-parent-cam {}: entry '{}' is not imu:camera",
+          s.imuExtrParentCam,
+          entry);
+      const std::string imuTok = entry.substr(0, colon), camTok = entry.substr(colon + 1);
+      const int imu = resolve(imuTok, numImus_, imuLabel);
+      const int cam = resolve(camTok, numCameras_, camLabel);
+      if (imu < 1 || cam < 0) {
+        // (the body IMU, index 0, has no extrinsics variables)
+        XR_CHECK(
+            !s.imuExtrParentCamGiven,
+            "--imu-extr-parent-cam {}: entry '{}': IMU '{}' -> {}, camera '{}' -> {}; an IMU other "
+            "than the body IMU (index 0) and a camera of the recording expected",
+            s.imuExtrParentCam,
+            entry,
+            imuTok,
+            imu,
+            camTok,
+            cam);
+        skipped += fmt::format(
+            "{}{} (IMU {}, camera {})", skipped.empty() ? "" : ", ", entry, imu, cam);
+        continue;
+      }
+      XR_CHECK_LT(parent[imu], 0, "--imu-extr-parent-cam: IMU {} given twice", imu);
+      parent[imu] = cam;
+      chained += fmt::format(
+          "{}IMU {} ({}) through camera {} ({})",
+          chained.empty() ? "" : ", ",
+          imu,
+          imuLabel(imu),
+          cam,
+          camLabel(cam));
+    }
+  }
+  prob_.imuExtrParentCam_set(parent);
+  if (verbosity_ != Muted) {
+    XR_LOGI(
+        "IMU extrinsics (--imu-extr-parent-cam {}{}): {}{}",
+        s.imuExtrParentCam,
+        s.imuExtrParentCamGiven ? "" : ", default",
+        chained.empty() ? std::string("direct form (T_Imu_BodyImu variables) for every IMU")
+                        : chained +
+                ": variables T_Imu_Cam, T_Imu_BodyImu = T_Imu_Cam * T_Cam_BodyImu; any other IMU "
+                "direct",
+        skipped.empty() ? std::string() : "; skipped (not in this recording or the body IMU): " + skipped);
   }
 }
 

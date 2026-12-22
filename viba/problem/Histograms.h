@@ -41,10 +41,13 @@ struct Histograms {
       small_thing::FactorStoreBase* imuCalibRWFactors,
       std::vector<small_thing::FactorStoreBase*> allCamIntrRWFactors,
       small_thing::FactorStoreBase* imuExtrRWFactors,
-      small_thing::FactorStoreBase* camExtrRWFactors) const;
+      small_thing::FactorStoreBase* camExtrRWFactors,
+      std::vector<small_thing::FactorStoreBase*> camFocalCoupleFactors = {}) const;
 
   void showHistogramsOmegaPriors(
       std::vector<small_thing::FactorStoreBase*> omegaPriorFactors) const;
+
+  void showHistogramsControlPoints(small_thing::FactorStoreBase* controlPointFactors) const;
 
   small_thing::Optimizer& opt;
 
@@ -57,6 +60,7 @@ struct Histograms {
   bool showFactoryCalibPriors = true;
   bool showAggregateCalibFactors = false; // one histogram for all rw/facprio factors
   bool showOmegaPriors = true;
+  bool showControlPoints = true;
 
   // (optional) function classifying the factors, used to print
   // separate histograms per-recording, or to separate tracking/global points
@@ -82,6 +86,7 @@ struct Histograms {
   HistSetting fpCamIntr = {.groupCol = [](int) { return Magenta; }};
   HistSetting fpImuExtr = {.groupCol = [](int) { return Magenta; }};
   HistSetting fpCamExtr = {.groupCol = [](int) { return Magenta; }};
+  HistSetting controlPoints = {.groupCol = [](int) { return Blue; }};
 };
 
 } // namespace visual_inertial_ba

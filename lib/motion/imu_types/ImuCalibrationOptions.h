@@ -93,6 +93,10 @@ struct ImuCalibrationOptions {
     errorStateSize += accelNonOrth ? 3 : 0;
     errorStateSize += referenceImuTimeOffset ? 1 : 0;
     errorStateSize += gyroAccelTimeOffset ? 1 : 0;
+    errorStateSize += gyroGSensitivity ? 9 : 0;
+    errorStateSize += accelAxesOffset ? 6 : 0;
+    errorStateSize += 3 * gyroNonLinearityOrds;
+    errorStateSize += 3 * accelNonLinearityOrds;
 
     return errorStateSize;
   }
@@ -105,6 +109,19 @@ struct ImuCalibrationOptions {
   bool accelNonOrth = false;
   bool referenceImuTimeOffset = false;
   bool gyroAccelTimeOffset = false;
+  // extended model (branch imu_model_ext; never set by the constructors above)
+  bool gyroGSensitivity = false;
+  // structure of the gyro g-sensitivity G (--imu-ext-gsens-mode). The error state keeps its 9
+  // slots (column-major) in every mode; the restricted modes use only some of them and leave the
+  // others inert (zero Jacobian, zero boxMinus, ignored by boxPlus): diagonal uses the slots of
+  // G(0,0), G(1,1), G(2,2) (0, 4, 8), isotropic (G = k I) uses slot 0 for k
+  static constexpr int kGSensFull = 0;
+  static constexpr int kGSensDiagonal = 1;
+  static constexpr int kGSensIsotropic = 2;
+  int gyroGSensitivityMode = kGSensFull;
+  bool accelAxesOffset = false;
+  int gyroNonLinearityOrds = 0; // 0..2: estimate the x^2 (1) and x^3 (2) coefficients
+  int accelNonLinearityOrds = 0;
 };
 
 } // namespace imu_types

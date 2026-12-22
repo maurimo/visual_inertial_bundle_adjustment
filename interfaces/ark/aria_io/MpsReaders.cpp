@@ -84,6 +84,11 @@ OnlineCalibration parseOnlineCalibration(const nlohmann::json& doc) {
   for (const auto& imuJson : imuDoc) {
     calib.imuCalibs.push_back(parseImuCalibration(imuJson));
   }
+  if (!legacy && doc.contains("ImuExtendedModels")) {
+    for (const auto& ext : doc["ImuExtendedModels"]) {
+      calib.imuExtended.push_back(ext.get<std::vector<double>>());
+    }
+  }
   return calib;
 }
 
@@ -130,6 +135,9 @@ nlohmann::json onlineCalibrationToJson(const OnlineCalibration& calib) {
     jImus.push_back(imuCalibrationToJson(imu));
   }
   json["ImuCalibrations"] = jImus;
+  if (!calib.imuExtended.empty()) {
+    json["ImuExtendedModels"] = calib.imuExtended;
+  }
   return json;
 }
 

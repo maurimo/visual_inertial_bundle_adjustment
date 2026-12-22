@@ -259,8 +259,10 @@ void SingleSessionProblem::gravityKnots_init(
   gravityKnotsSpacingUs_ = double(endTimestampUs - startTimestampUs) / (numKnots - 1);
   // (the optimizer keeps pointers to the variables: all are created before any factor)
   gravityKnots_.reserve(numKnots);
+  const bool carry = gPassCarry.on && int(gPassCarry.gravityKnots.size()) == numKnots;
+  const Vec3 start = gInitStart.gravityMag > 0.0 ? Vec3(nominal * (gInitStart.gravityMag / nominal.norm())) : nominal;
   for (int i = 0; i < numKnots; i++) {
-    gravityKnots_.emplace_back(nominal);
+    gravityKnots_.emplace_back(carry ? gPassCarry.gravityKnots[i] : start);
   }
   for (int i = 0; i < numKnots; i++) {
     opt_.addFactor(
@@ -325,8 +327,9 @@ void SingleSessionProblem::scaleKnots_init(
   scaleKnotsSpacingUs_ = double(endTimestampUs - startTimestampUs) / (numKnots - 1);
   // (the optimizer keeps pointers to the variables: all are created before any factor)
   scaleKnots_.reserve(numKnots);
+  const bool carry = gPassCarry.on && int(gPassCarry.scaleKnots.size()) == numKnots;
   for (int i = 0; i < numKnots; i++) {
-    scaleKnots_.emplace_back(Vec<1>::Ones());
+    scaleKnots_.emplace_back(carry ? gPassCarry.scaleKnots[i] : Vec<1>::Ones());
   }
   using Mat11 = Mat<1, 1>;
   for (int i = 0; i < numKnots; i++) {
@@ -386,21 +389,25 @@ void SingleSessionProblem::scaleKnots_apply(const std::vector<int64_t>& worldPoi
   // positions of the IMU, rebuilt from the steps
   std::unordered_map<int64_t, Vec3> oldPos, newPos;
   Vec3 prevOld = Vec3::Zero(), prevNew = Vec3::Zero();
-  int64_t prevTimestampUs = -1;
+  int64_t prevTimestampUs = -1, prevRig = -1;
   const auto rigs = sortedRigIndices();
   for (const int64_t j : rigs) {
     const auto& rig = findOrDie(inertialPoses_, j);
     const Vec3 pos = rig.T_bodyImu_world.value.inverse().translation();
     Vec3 pos2 = pos;
     if (prevTimestampUs >= 0) {
-      pos2 = prevNew +
-          (pos - prevOld) / scaleKnots_valueAt((prevTimestampUs + rig.timestampUs) / 2);
+      // (a segment break: no IMU between the two rigs, the step stays as it is)
+      const double s = segmentBreak_between(prevRig, j)
+          ? 1.0
+          : scaleKnots_valueAt((prevTimestampUs + rig.timestampUs) / 2);
+      pos2 = prevNew + (pos - prevOld) / s;
     }
     oldPos[j] = pos;
     newPos[j] = pos2;
     prevOld = pos;
     prevNew = pos2;
     prevTimestampUs = rig.timestampUs;
+    prevRig = j;
   }
   // points
   for (size_t i = 0; i < pointTracks_.size(); i++) {
@@ -493,6 +500,26 @@ void SingleSessionProblem::yawKnots_init(
     if (times.size() == 2) {
       times = {0.0, 0.5 * lengthSec, lengthSec}; // (two knots at least)
     }
+    // segment breaks: at most one boundary strictly inside each (the first), so that the two rigs
+    // of the junction are in the same or in neighbouring intervals (merging intervals never makes
+    // a track cover more of them)
+    for (const auto& [a, d] : segmentBreakList_) {
+      const double tA = (findOrDie(inertialPoses_, a).timestampUs - yawKnotsStartUs_) * 1e-6;
+      const double tD = (findOrDie(inertialPoses_, d).timestampUs - yawKnotsStartUs_) * 1e-6;
+      bool first = true;
+      std::vector<double> kept;
+      for (const double t : times) {
+        if (t > tA && t < tD) {
+          if (!first) {
+            continue;
+          }
+          first = false;
+        }
+        kept.push_back(t);
+      }
+      times = kept;
+    }
+    XR_CHECK_GE(times.size(), 3);
   }
   const int numKnots = yawPath_.numKnots();
   yawRigOrder_.clear();
@@ -872,20 +899,48 @@ void SingleSessionProblem::T_Imu_BodyImu_setRef(int64_t rigIndex, int s, int ind
   rigImuToExtrIndex_[{rigIndex, s}] = index;
 }
 
+void SingleSessionProblem::imuExtrParentCam_set(const std::vector<int>& parentCamPerImu) {
+  XR_CHECK(Ts_Imu_BodyImu_.empty(), "The IMU extrinsics' parents are set before their variables");
+  XR_CHECK(parentCamPerImu.empty() || parentCamPerImu[0] < 0, "The body IMU has no parent camera");
+  imuExtrParentCam_ = parentCamPerImu;
+}
+
+int SingleSessionProblem::imuExtrParentCam(int s) const {
+  return s >= 0 && s < int(imuExtrParentCam_.size()) ? imuExtrParentCam_[s] : -1;
+}
+
+ExtrinsicsVariable& SingleSessionProblem::T_Imu_Parent(int64_t rigIndex, int s) {
+  return Ts_Imu_BodyImu_[findOrDie(rigImuToExtrIndex_, {rigIndex, s})];
+}
+
+const ExtrinsicsVariable& SingleSessionProblem::T_Imu_Parent(int64_t rigIndex, int s) const {
+  return Ts_Imu_BodyImu_[findOrDie(rigImuToExtrIndex_, {rigIndex, s})];
+}
+
+SE3 SingleSessionProblem::T_Imu_BodyImu_value(int64_t rigIndex, int s) const {
+  const SE3& T_Imu_Parent_value = T_Imu_Parent(rigIndex, s).var.value;
+  const int cam = imuExtrParentCam(s);
+  return cam < 0 ? T_Imu_Parent_value : T_Imu_Parent_value * T_Cam_BodyImu(rigIndex, cam).var.value;
+}
+
 ExtrinsicsVariable& SingleSessionProblem::T_Imu_BodyImu(int64_t rigIndex, int s) {
+  XR_CHECK_LT(imuExtrParentCam(s), 0, "IMU {}: extrinsics chained through a camera", s);
   return Ts_Imu_BodyImu_[findOrDie(rigImuToExtrIndex_, {rigIndex, s})];
 }
 
 const ExtrinsicsVariable& SingleSessionProblem::T_Imu_BodyImu(int64_t rigIndex, int s) const {
+  XR_CHECK_LT(imuExtrParentCam(s), 0, "IMU {}: extrinsics chained through a camera", s);
   return Ts_Imu_BodyImu_[findOrDie(rigImuToExtrIndex_, {rigIndex, s})];
 }
 
 ExtrinsicsVariable* SingleSessionProblem::T_Imu_BodyImu_find(int64_t rigIndex, int s) {
+  XR_CHECK_LT(imuExtrParentCam(s), 0, "IMU {}: extrinsics chained through a camera", s);
   const auto it = rigImuToExtrIndex_.find({rigIndex, s});
   return it != rigImuToExtrIndex_.end() ? &Ts_Imu_BodyImu_[it->second] : nullptr;
 }
 
 const ExtrinsicsVariable* SingleSessionProblem::T_Imu_BodyImu_find(int64_t rigIndex, int s) const {
+  XR_CHECK_LT(imuExtrParentCam(s), 0, "IMU {}: extrinsics chained through a camera", s);
   const auto it = rigImuToExtrIndex_.find({rigIndex, s});
   return it != rigImuToExtrIndex_.end() ? &Ts_Imu_BodyImu_[it->second] : nullptr;
 }
@@ -966,6 +1021,37 @@ const SoftLossType& SingleSessionProblem::imuErrorLoss() const {
 
 void SingleSessionProblem::detectorBiases_init(int numCameras) {
   detectorBiases_.assign(numCameras, Vec2::Zero());
+  if (gPassCarry.on && int(gPassCarry.detectorBiases.size()) == numCameras) {
+    for (int c = 0; c < numCameras; c++) {
+      detectorBiases_[c].value = gPassCarry.detectorBiases[c];
+    }
+  }
+}
+
+PassCarry gPassCarry;
+InitStartValues gInitStart;
+
+void SingleSessionProblem::passCarrySave() const {
+  gPassCarry.gravityKnots.clear();
+  for (const auto& k : gravityKnots_) {
+    gPassCarry.gravityKnots.push_back(k.value);
+  }
+  gPassCarry.imuThermal.clear();
+  for (const auto& c : imuThermalCoeffs_) {
+    gPassCarry.imuThermal.push_back(c.value);
+  }
+  gPassCarry.scaleKnots.clear();
+  for (const auto& k : scaleKnots_) {
+    gPassCarry.scaleKnots.push_back(k.value);
+  }
+  gPassCarry.detectorBiases.clear();
+  for (const auto& b : detectorBiases_) {
+    gPassCarry.detectorBiases.push_back(b.value);
+  }
+  gPassCarry.camRigRot.clear();
+  if (camRigRotOn_) {
+    gPassCarry.camRigRot.push_back(camRigRot_.value);
+  }
 }
 
 Point2DVariable& SingleSessionProblem::detectorBias(int camIndex) {

@@ -45,6 +45,28 @@ using CamerasAtRig = std::function<std::vector<CameraAtRig>(int64_t rigIndex)>;
 // tracking statistics of the open-loop problem in [t0, t1]
 using IntervalStatsFn = std::function<IntervalStats(int64_t t0Us, int64_t t1Us)>;
 
+// A segment break of the open-loop problem (--segment-breaks): no IMU between its two key rigs ka
+// and kd (consecutive), their relative pose held by a junction factor whose loop-stage covariance
+// is the break file's. In the pose graph the odometry edge ka -> kd is replaced by that junction
+// (JunctionEdgeFactor); ka and kd are always nodes; candidate pairs across it are searched and
+// gated with its uncertainty.
+struct SegmentBreakEdge {
+  int64_t rigA = -1, rigD = -1; // KeyRig::rigIndex of ka and kd
+  Mat<4, 4> sqrtInfo = Mat<4, 4>::Identity(); // (x, y, z [m], psi [rad]): S^T S = C^-1
+  Vec4 e0 = Vec4::Zero(); // the junction's error at the open-loop states
+  double yawA = 0.0; // the junction's a_a at the open-loop states (its x, y are in Rz(-a_a))
+};
+
+// a further whitened constraint between two key rigs, a function of their corrected poses
+// T_world_body (the bridges' GPS term, dim 3, and barometer term, dim 1)
+struct PoseFunctionEdge {
+  int64_t rigA = -1, rigB = -1; // KeyRig::rigIndex
+  int dim = 3;
+  std::function<VecX(const SE3& T_world_a, const SE3& T_world_b)> residual;
+  double huber = 0.0; // on the norm of the whitened residual (<= 0: none)
+  std::string label;
+};
+
 struct LoopClosureSettings {
   PoseGraphVariant variant = PoseGraphVariant::RigPoses;
   // LC-KRs and candidates
@@ -55,6 +77,9 @@ struct LoopClosureSettings {
   double partnerSeparationSec = 8.0;
   int64_t timeToleranceUs = 2000; // match-source times against key-rig times
   // verification
+  // --lc-grid-by-support: in each grid slot the key rig with the most correspondences to an earlier candidate
+  // partner (one camera combination) instead of the one nearest the slot time (default off)
+  bool gridBySupport = false;
   int minMatches = 20; // correspondences of a camera combination before RANSAC
   int minInliers = 20;
   RansacSettings ransac;
@@ -84,6 +109,13 @@ struct LoopClosureSettings {
   double knotRateSigma = 0.01; // priors of the knots [rad/s], [m/s]
   double knotVelSigma = 1.0;
   int numThreads = 1;
+  // segment breaks and further edges (both stages)
+  std::vector<SegmentBreakEdge> breaks;
+  std::vector<PoseFunctionEdge> functionEdges;
+  // a candidate pair across breaks: the radius grows by this many sds of the relative horizontal
+  // position the breaks leave uncertain (sqrt(C_xx + C_yy + C_psipsi |p_b - p_kd|^2) per break),
+  // and the rotation-prior gate by this many sds of their heading
+  double breakGateSigmas = 3.0;
 };
 
 struct LoopClosureResult {

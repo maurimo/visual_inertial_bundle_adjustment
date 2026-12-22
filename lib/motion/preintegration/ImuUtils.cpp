@@ -92,6 +92,10 @@ std::string printableImuCalibJacDelta(
     ShowField(accelNonorth, 3);
     ShowField(referenceImuTimeOffset, 1);
     ShowField(gyroAccelTimeOffset, 1);
+    ShowField(gyroGSensitivity, 9);
+    ShowField(accelAxesOffset, 6);
+    ShowField(gyroNonLinearity, 3 * jacInd.gyroNonLinearityOrds());
+    ShowField(accelNonLinearity, 3 * jacInd.accelNonLinearityOrds());
 
 #undef ShowField
   }

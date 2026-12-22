@@ -160,8 +160,14 @@ static std::tuple<double, double, int> optimizeOnePoint(
   return {startCost, endCost, nIts};
 }
 
-void refinePoints(small_thing::Optimizer& opt, bool muted) {
+void refinePoints(
+    small_thing::Optimizer& opt,
+    bool muted,
+    const std::unordered_set<const small_thing::VarBase*>& skip) {
   std::unordered_map<PointVariable*, FactorList> ptVarToFactorList = perPointTracks(opt);
+  for (const auto* var : skip) {
+    ptVarToFactorList.erase(static_cast<PointVariable*>(const_cast<small_thing::VarBase*>(var)));
+  }
   if (!muted) {
     XR_LOGI("Refining {} points", ptVarToFactorList.size());
   }

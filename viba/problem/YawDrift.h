@@ -160,6 +160,14 @@ struct YawDrifted {
   YawDrifted(const Base& base, const YawDriftPath* path, int rigA, int rigB, int knot0)
       : base_(base), path_(path), rigA_(rigA), rigB_(rigB), knot0_(knot0) {}
 
+  // (diagnostics, --dump-visual-motion) the wrapped factor, and the same drift around another one
+  const Base& base() const {
+    return base_;
+  }
+  YawDrifted withBase(const Base& base) const {
+    return YawDrifted(base, path_, rigA_, rigB_, knot0_);
+  }
+
   auto operator()(
       const V&... values,
       const Knot& knotA,

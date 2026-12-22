@@ -18,7 +18,8 @@ namespace imu_types {
 // values correspond to unused variables.
 struct ImuCalibrationJacobianIndices {
   // Max columns of the jacobian.
-  static constexpr int kMaxCalibrationStateSize = 23;
+  // 23 for the linear model, + 9 (gyro g-sensitivity) + 6 (accel axes offsets) + 2 x 6 (non-linearity)
+  static constexpr int kMaxCalibrationStateSize = 50;
 
   // The calibration param indices (e.g. gyroBiasIdx()) correspond to columns in the jacobian.
   // The following three constants correspond to the estimated values, i.e. the rows of the
@@ -92,6 +93,29 @@ struct ImuCalibrationJacobianIndices {
       gyroAccelTimeOffsetIdx_ = -1;
     }
 
+    gyroGSensitivityIdx_ = -1;
+    gyroGSensitivityMode_ = estimationOptions.gyroGSensitivityMode;
+    if (estimationOptions.gyroGSensitivity) {
+      gyroGSensitivityIdx_ = runningIdx;
+      runningIdx += 9;
+    }
+    accelAxesOffsetIdx_ = -1;
+    if (estimationOptions.accelAxesOffset) {
+      accelAxesOffsetIdx_ = runningIdx;
+      runningIdx += 6;
+    }
+    gyroNonLinearityOrds_ = estimationOptions.gyroNonLinearityOrds;
+    gyroNonLinearityIdx_ = -1;
+    if (gyroNonLinearityOrds_ > 0) {
+      gyroNonLinearityIdx_ = runningIdx;
+      runningIdx += 3 * gyroNonLinearityOrds_;
+    }
+    accelNonLinearityOrds_ = estimationOptions.accelNonLinearityOrds;
+    accelNonLinearityIdx_ = -1;
+    if (accelNonLinearityOrds_ > 0) {
+      accelNonLinearityIdx_ = runningIdx;
+      runningIdx += 3 * accelNonLinearityOrds_;
+    }
     errorStateSize_ = runningIdx;
   }
 
@@ -106,6 +130,11 @@ struct ImuCalibrationJacobianIndices {
         accelNonorthIdx() >= 0,
         referenceImuTimeOffsetIdx() >= 0,
         gyroAccelTimeOffsetIdx() >= 0);
+    options.gyroGSensitivity = gyroGSensitivityIdx() >= 0;
+    options.gyroGSensitivityMode = gyroGSensitivityMode_;
+    options.accelAxesOffset = accelAxesOffsetIdx() >= 0;
+    options.gyroNonLinearityOrds = gyroNonLinearityOrds_;
+    options.accelNonLinearityOrds = accelNonLinearityOrds_;
     return options;
   }
 
@@ -136,6 +165,29 @@ struct ImuCalibrationJacobianIndices {
     return gyroAccelTimeOffsetIdx_;
   }
 
+  int gyroGSensitivityIdx() const {
+    return gyroGSensitivityIdx_;
+  }
+  // ImuCalibrationOptions::kGSensFull / kGSensDiagonal / kGSensIsotropic
+  int gyroGSensitivityMode() const {
+    return gyroGSensitivityMode_;
+  }
+  int accelAxesOffsetIdx() const {
+    return accelAxesOffsetIdx_;
+  }
+  int gyroNonLinearityIdx() const {
+    return gyroNonLinearityIdx_;
+  }
+  int accelNonLinearityIdx() const {
+    return accelNonLinearityIdx_;
+  }
+  int gyroNonLinearityOrds() const {
+    return gyroNonLinearityOrds_;
+  }
+  int accelNonLinearityOrds() const {
+    return accelNonLinearityOrds_;
+  }
+
   int getErrorStateSize() const {
     return errorStateSize_;
   }
@@ -148,6 +200,13 @@ struct ImuCalibrationJacobianIndices {
         (accelNonorthIdx_ == other.accelNonorthIdx_) &&
         (referenceImuTimeOffsetIdx_ == other.referenceImuTimeOffsetIdx_) &&
         (gyroAccelTimeOffsetIdx_ == other.gyroAccelTimeOffsetIdx_) &&
+        (gyroGSensitivityIdx_ == other.gyroGSensitivityIdx_) &&
+        (gyroGSensitivityMode_ == other.gyroGSensitivityMode_) &&
+        (accelAxesOffsetIdx_ == other.accelAxesOffsetIdx_) &&
+        (gyroNonLinearityIdx_ == other.gyroNonLinearityIdx_) &&
+        (accelNonLinearityIdx_ == other.accelNonLinearityIdx_) &&
+        (gyroNonLinearityOrds_ == other.gyroNonLinearityOrds_) &&
+        (accelNonLinearityOrds_ == other.accelNonLinearityOrds_) &&
         (errorStateSize_ == other.errorStateSize_));
   }
 
@@ -182,6 +241,24 @@ struct ImuCalibrationJacobianIndices {
       return false;
     }
 
+    if (gyroGSensitivityIdx() >= 0 &&
+        (other.gyroGSensitivityIdx() != gyroGSensitivityIdx() ||
+         other.gyroGSensitivityMode() != gyroGSensitivityMode())) {
+      return false;
+    }
+    if (accelAxesOffsetIdx() >= 0 && other.accelAxesOffsetIdx() != accelAxesOffsetIdx()) {
+      return false;
+    }
+    if (gyroNonLinearityIdx() >= 0 &&
+        (other.gyroNonLinearityIdx() != gyroNonLinearityIdx() ||
+         other.gyroNonLinearityOrds() != gyroNonLinearityOrds())) {
+      return false;
+    }
+    if (accelNonLinearityIdx() >= 0 &&
+        (other.accelNonLinearityIdx() != accelNonLinearityIdx() ||
+         other.accelNonLinearityOrds() != accelNonLinearityOrds())) {
+      return false;
+    }
     return true;
   }
 
@@ -194,6 +271,13 @@ struct ImuCalibrationJacobianIndices {
   int accelNonorthIdx_ = -1;
   int referenceImuTimeOffsetIdx_ = -1;
   int gyroAccelTimeOffsetIdx_ = -1;
+  int gyroGSensitivityIdx_ = -1;
+  int gyroGSensitivityMode_ = 0; // ImuCalibrationOptions::kGSensFull
+  int accelAxesOffsetIdx_ = -1;
+  int gyroNonLinearityIdx_ = -1;
+  int accelNonLinearityIdx_ = -1;
+  int gyroNonLinearityOrds_ = 0;
+  int accelNonLinearityOrds_ = 0;
 
   int errorStateSize_ = 0;
 };

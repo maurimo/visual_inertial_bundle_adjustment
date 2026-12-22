@@ -42,9 +42,17 @@ void saveOnlineCalib(
       calib.cameraCalibs.push_back(std::move(model));
     }
 
+    bool anyExtended = false;
+    for (int s = 0; s < numImus; s++) {
+      anyExtended |= prob.imuCalib(rigIndex, s).var.value.modelParams.hasExtendedModel();
+    }
     for (int s = 0; s < numImus; s++) {
       const auto& imuModel = prob.imuCalib(rigIndex, s).var.value.modelParams;
-      SE3 T_Imu_BodyImu = s == 0 ? SE3() : prob.T_Imu_BodyImu(rigIndex, s).var.value;
+      if (anyExtended) {
+        calib.imuExtended.push_back(extendedImuModelToVec(imuModel));
+      }
+      // (derived, T_Imu_Cam * T_Cam_BodyImu, for an IMU chained through a camera)
+      SE3 T_Imu_BodyImu = s == 0 ? SE3() : prob.T_Imu_BodyImu_value(rigIndex, s);
       calib.imuCalibs.push_back(toImuCalibration(
           imuModel,
           fData.slamInfo.imuLabels[s],

@@ -72,6 +72,12 @@ target_include_directories(ark_io PUBLIC ".")
 add_executable(ark_vi_ba main_AriaKit_ViBa.cpp)
 target_link_libraries (ark_vi_ba ark_io CLI11::CLI11)
 
+# sd_parity (2026-12-10, parity work): SLAM Dunk's batch problem built and solved with VI-BA's optimizer (small_thing);
+# a separate binary, ark_vi_ba is unchanged
+find_package(Threads REQUIRED)
+add_executable(sd_parity sd_parity/SdParity.cpp sd_parity/SdMath.h)
+target_link_libraries(sd_parity ${BASPACHO_LIBRARY} small_thing Threads::Threads)
+
 
 # Check for Graphic context availability
 find_package(OpenGL)
@@ -82,7 +88,7 @@ endif()
 
 set(COMPILE_GUI_APP ${OpenGL_FOUND} AND (NOT UNIX OR APPLE OR X11_FOUND))
 
-if(COMPILE_GUI_APP)
+if(COMPILE_GUI_APP AND NOT VIBA_NO_GUI)  # viba_ref: GUI disabled with -DVIBA_NO_GUI=ON (no OpenGL here)
     message(STATUS "Everything for building gui library was found.")
     # ImGui + Sokol + ImPlot  library
     add_library(imgui_sokol

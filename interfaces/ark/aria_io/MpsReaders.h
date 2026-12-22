@@ -28,6 +28,10 @@ struct OnlineCalibration {
   int64_t utcTimestampNs = 0;
   std::vector<calibration::CameraCalibration> cameraCalibs;
   std::vector<calibration::ImuCalibration> imuCalibs;
+  // extended IMU model terms per IMU (VI-BA extension, key "ImuExtendedModels"): 27 values,
+  // gyro g-sensitivity (9, column major), accel axes offsets (6), gyro nonlinearity (6),
+  // accel nonlinearity (6). Empty when absent.
+  std::vector<std::vector<double>> imuExtended;
 };
 
 /// One json object per line. Supports the format since MPS 1.1 (with optional "ImageSizes" and

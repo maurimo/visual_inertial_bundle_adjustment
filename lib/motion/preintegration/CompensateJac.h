@@ -34,6 +34,24 @@ void boxMinus(
     const ImuCalibrationJacobianIndices& jacInd,
     Ref<VecX> res);
 
+// the extended-model parts of boxPlus / boxMinus (gyro g-sensitivity, accel axes offsets,
+// non-linearity; all additive, matrices column-major), shared with VI-BA's ImuCalibParam
+void boxPlusExtended(
+    ImuMeasurementModelParameters& modelParams,
+    const ImuCalibrationJacobianIndices& jacInd,
+    Ref<const VecX> correction);
+void boxMinusExtended(
+    const ImuMeasurementModelParameters& modelParams,
+    const ImuMeasurementModelParameters& refModelParams,
+    const ImuCalibrationJacobianIndices& jacInd,
+    Ref<VecX> res);
+
+// put the gyro g-sensitivity on the structure of jacInd's mode (diagonal: off-diagonal elements to
+// 0; isotropic: G -> trace(G)/3 I); no change in the full mode or when G is not estimated
+void projectGyroGSensitivity(
+    ImuMeasurementModelParameters& modelParams,
+    const ImuCalibrationJacobianIndices& jacInd);
+
 // compute compensated gyro/accel and jacobian wrt full calibration
 void getCompensatedImuMeasurementAndJac(
     const ImuMeasurementModelParameters& modelParams,

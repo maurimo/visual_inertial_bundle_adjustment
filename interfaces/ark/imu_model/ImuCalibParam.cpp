@@ -6,6 +6,7 @@
  */
 
 #include <imu_model/ImuCalibParam.h>
+#include <preintegration/CompensateJac.h>
 
 #define DEFAULT_LOG_CHANNEL "ViBa::ImuCalibParam"
 #include <logging/Log.h>
@@ -49,6 +50,12 @@ void printEstOptionsVsDefaults(
       P(accelNonOrth),
       P(referenceImuTimeOffset),
       P(gyroAccelTimeOffset));
+  if (opt.gyroGSensitivity || opt.accelAxesOffset || opt.gyroNonLinearityOrds > 0 ||
+      opt.accelNonLinearityOrds > 0) {
+    XR_LOGI(
+        "{} (extended model): gyroGSensitivity {} accelAxesOffset {} gyroNonLinearityOrds {} accelNonLinearityOrds {}",
+        message, opt.gyroGSensitivity, opt.accelAxesOffset, opt.gyroNonLinearityOrds, opt.accelNonLinearityOrds);
+  }
 #undef P
 }
 
@@ -113,6 +120,8 @@ void ImuCalibParam::boxPlus(Eigen::Ref<const Eigen::VectorXd> correction) {
   if (estOpts->gyroAccelTimeOffset) {
     modelParams.dtReferenceAccelSec += correction(jacInd->gyroAccelTimeOffsetIdx());
   }
+
+  preintegration::boxPlusExtended(modelParams, *jacInd, correction);
 }
 
 // compute the residual to another state (aka boxMinus)
@@ -175,6 +184,8 @@ void ImuCalibParam::boxMinus(
         (modelParams.dtReferenceAccelSec - modelParams.dtReferenceGyroSec) -
         (refModelParams.dtReferenceAccelSec - refModelParams.dtReferenceGyroSec);
   }
+
+  preintegration::boxMinusExtended(modelParams, refModelParams, *jacInd, res);
 }
 
 void ImuCalibParam::eachNamedDeltaComponent(
@@ -225,6 +236,10 @@ void VarSpec<visual_inertial_ba::ImuCalibParam>::getData(
   data.segment(21, 9) = Eigen::Map<const Eigen::Vector<double, 9>>(modelParams.accelNonorth.data());
   data[30] = modelParams.dtReferenceAccelSec;
   data[31] = modelParams.dtReferenceGyroSec;
+  data.segment(32, 9) = Eigen::Map<const Eigen::Vector<double, 9>>(modelParams.gyroGSensitivity.data());
+  data.segment(41, 6) = Eigen::Map<const Eigen::Vector<double, 6>>(modelParams.accelAxesOffsetM.data());
+  data.segment(47, 6) = Eigen::Map<const Eigen::Vector<double, 6>>(modelParams.gyroNonLinearity.data());
+  data.segment(53, 6) = Eigen::Map<const Eigen::Vector<double, 6>>(modelParams.accelNonLinearity.data());
 }
 
 void VarSpec<visual_inertial_ba::ImuCalibParam>::setData(
@@ -241,6 +256,10 @@ void VarSpec<visual_inertial_ba::ImuCalibParam>::setData(
   Eigen::Map<Eigen::Vector<double, 9>>(modelParams.accelNonorth.data()) = data.segment(21, 9);
   modelParams.dtReferenceAccelSec = data[30];
   modelParams.dtReferenceGyroSec = data[31];
+  Eigen::Map<Eigen::Vector<double, 9>>(modelParams.gyroGSensitivity.data()) = data.segment(32, 9);
+  Eigen::Map<Eigen::Vector<double, 6>>(modelParams.accelAxesOffsetM.data()) = data.segment(41, 6);
+  Eigen::Map<Eigen::Vector<double, 6>>(modelParams.gyroNonLinearity.data()) = data.segment(47, 6);
+  Eigen::Map<Eigen::Vector<double, 6>>(modelParams.accelNonLinearity.data()) = data.segment(53, 6);
 }
 
 } // namespace small_thing

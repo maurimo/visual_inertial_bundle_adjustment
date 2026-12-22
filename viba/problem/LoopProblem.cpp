@@ -33,6 +33,210 @@ LoopObservationStore* SingleSessionProblem::loopStore() {
   return loopStore_;
 }
 
+LoopBridgeStore* SingleSessionProblem::loopBridgeStore() {
+  if (loopBridgeStore_ == nullptr) {
+    loopBridgeStore_ = &opt_.factorStores.get<LoopBridgeStore>();
+  }
+  std::vector<KnotVariable*> knots;
+  for (auto& k : yawKnots_) {
+    knots.push_back(&k);
+  }
+  loopBridgeStore_->setDrift(yawKnots_.empty() ? nullptr : &yawPath_, knots);
+  loopStore()->setBridges(loopBridgeStore_);
+  return loopBridgeStore_;
+}
+
+int64_t SingleSessionProblem::addLoopBridge(int64_t rigIndexB, int64_t rigIndexC, LoopBridge b) {
+  auto* store = loopBridgeStore();
+  b.rigB = &findOrDie(inertialPoses_, rigIndexB).T_bodyImu_world;
+  b.rigC = &findOrDie(inertialPoses_, rigIndexC).T_bodyImu_world;
+  b.pathB = b.pathC = -1;
+  b.kLo = 0;
+  b.kHi = -1;
+  if (!yawKnots_.empty()) {
+    b.pathB = findOrDie(yawRigOrder_, rigIndexB);
+    b.pathC = findOrDie(yawRigOrder_, rigIndexC);
+    const double tB = yawPath_.timeSec[b.pathB], tC = yawPath_.timeSec[b.pathC];
+    b.kLo = yawPath_.intervalOf(std::min(tB, tC));
+    b.kHi = yawPath_.intervalOf(std::max(tB, tC));
+  }
+  store->addBridge(std::move(b));
+  return store->numCosts() - 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Segment breaks and their junction factors
+
+namespace {
+
+// yaw(M) = atan2(M10 - M01, M00 + M11) and its derivative g for a perturbation Exp(phi) M (phi in
+// the world), as in LoopBundle.cpp
+double junctionYaw(const Mat33& M, Vec3& g) {
+  const double c = M(0, 0) + M(1, 1), s = M(1, 0) - M(0, 1);
+  const double n = c * c + s * s;
+  g = Vec3((-c * M(2, 0) + s * M(2, 1)) / n, (-c * M(2, 1) - s * M(2, 0)) / n, 1.0);
+  return std::atan2(s, c);
+}
+
+// the raw junction error (x, y, z, psi) of two body-IMU poses T_A, T_D (T_bodyImu_world) and its
+// Jacobians with respect to their left perturbations (dt, dw): p -> p - R_world_rig dt,
+// R_world_rig -> R_world_rig Exp(-dw) (a world rotation -R_world_rig dw)
+Vec4 junctionRawError(
+    const SE3& T_A,
+    const SE3& T_D,
+    const SO3& R_a0,
+    const SO3& R_d0,
+    const Vec3& dp0,
+    Mat<4, 6>* JA,
+    Mat<4, 6>* JD) {
+  const Mat33 RwA = T_A.so3().inverse().matrix(), RwD = T_D.so3().inverse().matrix();
+  const Vec3 p_a = -(RwA * T_A.translation()), p_d = -(RwD * T_D.translation());
+  Vec3 gA, gD;
+  const double aA = junctionYaw(RwA * R_a0.inverse().matrix(), gA);
+  const double aD = junctionYaw(RwD * R_d0.inverse().matrix(), gD);
+  const Vec3 dp = p_d - p_a;
+  const double ca = std::cos(aA), sa = std::sin(aA);
+  Mat22 Rm; // Rz(-a_a) in the plane
+  Rm << ca, sa, -sa, ca;
+  const Vec2 f = Rm * dp.head<2>();
+  Vec4 e;
+  e.head<2>() = f - dp0.head<2>();
+  e[2] = dp.z() - dp0.z();
+  e[3] = std::remainder(aD - aA, 2.0 * M_PI);
+  if (JA || JD) {
+    const Vec2 h(f.y(), -f.x()); // d f / d a_a
+    const Mat<1, 3> daA_w = -(gA.transpose() * RwA), daD_w = -(gD.transpose() * RwD);
+    if (JA) {
+      // d dp / d dt_a = +R_world_A, d a_a / d dw_a = daA_w
+      JA->setZero();
+      JA->block<2, 3>(0, 0) = Rm * RwA.topRows<2>();
+      JA->block<2, 3>(0, 3) = h * daA_w;
+      JA->block<1, 3>(2, 0) = RwA.row(2);
+      JA->block<1, 3>(3, 3) = -daA_w;
+    }
+    if (JD) {
+      JD->setZero();
+      JD->block<2, 3>(0, 0) = -(Rm * RwD.topRows<2>());
+      JD->block<1, 3>(2, 0) = -RwD.row(2);
+      JD->block<1, 3>(3, 3) = daD_w;
+    }
+  }
+  return e;
+}
+
+// the junction factor: A e (A = *sqrtInfo, changed between stages); roll, pitch and velocities free
+struct SegmentJunctionFactor {
+  const Mat<4, 4>* sqrtInfo;
+  SO3 R_a0, R_d0;
+  Vec3 dp0;
+  Vec4 operator()(const SE3& T_A, const SE3& T_D, Ref<Mat<4, 6>> JA, Ref<Mat<4, 6>> JD) const {
+    Mat<4, 6> ja, jd;
+    const bool needA = !small_thing::isNull(JA), needD = !small_thing::isNull(JD);
+    const Vec4 e =
+        junctionRawError(T_A, T_D, R_a0, R_d0, dp0, needA ? &ja : nullptr, needD ? &jd : nullptr);
+    if (needA) {
+      JA = *sqrtInfo * ja;
+    }
+    if (needD) {
+      JD = *sqrtInfo * jd;
+    }
+    return *sqrtInfo * e;
+  }
+};
+
+Mat<4, 4> upperSqrt(const Mat<4, 4>& info, const char* what) {
+  const Eigen::LLT<Mat<4, 4>> llt(0.5 * (info + info.transpose()));
+  XR_CHECK(llt.info() == Eigen::Success, "segment junction: {} information not positive definite", what);
+  return Mat<4, 4>(llt.matrixL()).transpose(); // A^T A = L L^T
+}
+
+} // namespace
+
+void SingleSessionProblem::segmentBreaks_set(const std::vector<std::pair<int64_t, int64_t>>& rigPairs) {
+  XR_CHECK(yawKnots_.empty(), "segmentBreaks_set: before yawKnots_init");
+  segmentBreakList_ = rigPairs;
+  const auto rigs = sortedRigIndices();
+  for (const auto& [a, d] : rigPairs) {
+    const auto it = std::find(rigs.begin(), rigs.end(), a);
+    XR_CHECK(
+        it != rigs.end() && std::next(it) != rigs.end() && *std::next(it) == d,
+        "segment break: rigs {} and {} are not consecutive key rigs",
+        a,
+        d);
+  }
+}
+
+int64_t SingleSessionProblem::addSegmentJunction(
+    int64_t rigA,
+    int64_t rigD,
+    const Mat<4, 4>& stiffInfo,
+    const Mat<4, 4>& loopInfo) {
+  auto& varA = findOrDie(inertialPoses_, rigA).T_bodyImu_world;
+  auto& varD = findOrDie(inertialPoses_, rigD).T_bodyImu_world;
+  SegmentJunction& j = segmentJunctions_.emplace_back();
+  j.rigA = rigA;
+  j.rigD = rigD;
+  // the reference: the true states now (the variables themselves when the knots are 0)
+  SE3 T_A = varA.value, T_D = varD.value;
+  for (const auto& s : yawKnots_trueStates()) {
+    if (s.rigIndex == rigA) {
+      T_A = s.T_bodyImu_world;
+    }
+    if (s.rigIndex == rigD) {
+      T_D = s.T_bodyImu_world;
+    }
+  }
+  j.R_a0 = T_A.so3().inverse();
+  j.R_d0 = T_D.so3().inverse();
+  j.dp0 = T_D.inverse().translation() - T_A.inverse().translation();
+  j.stiffSqrt = upperSqrt(stiffInfo, "stiff");
+  j.loopSqrt = upperSqrt(loopInfo, "loop-stage");
+  j.sqrtInfo = j.stiffSqrt;
+  const SegmentJunctionFactor f{&j.sqrtInfo, j.R_a0, j.R_d0, j.dp0};
+  if (!yawKnots_.empty()) {
+    const int a = findOrDie(yawRigOrder_, rigA);
+    const int d = findOrDie(yawRigOrder_, rigD);
+    const int knot = yawPath_.knotPairFor(a, d);
+    XR_CHECK_GE(knot, 0, "segment junction {} -> {}: the two rigs more than a drift-knot interval apart", rigA, rigD);
+    using Wrapped = YawDrifted<SegmentJunctionFactor, 4, 0, -1, 1, -1, SE3, SE3>;
+    opt_.addFactor(Wrapped(f, &yawPath_, a, d, knot), varA, varD, yawKnots_[knot], yawKnots_[knot + 1]);
+  } else {
+    opt_.addFactor(SegmentJunctionFactor(f), varA, varD);
+  }
+  return int64_t(segmentJunctions_.size()) - 1;
+}
+
+void SingleSessionProblem::segmentJunctions_useLoopPrior(bool loop) {
+  for (auto& j : segmentJunctions_) {
+    j.sqrtInfo = loop ? j.loopSqrt : j.stiffSqrt;
+  }
+}
+
+Vec4 SingleSessionProblem::segmentJunction_error(int64_t i) const {
+  const SegmentJunction& j = segmentJunctions_.at(i);
+  SE3 T_A, T_D;
+  for (const auto& s : yawKnots_trueStates()) {
+    if (s.rigIndex == j.rigA) {
+      T_A = s.T_bodyImu_world;
+    }
+    if (s.rigIndex == j.rigD) {
+      T_D = s.T_bodyImu_world;
+    }
+  }
+  return junctionRawError(T_A, T_D, j.R_a0, j.R_d0, j.dp0, nullptr, nullptr);
+}
+
+double SingleSessionProblem::segmentJunction_yawA(int64_t i) const {
+  const SegmentJunction& j = segmentJunctions_.at(i);
+  for (const auto& s : yawKnots_trueStates()) {
+    if (s.rigIndex == j.rigA) {
+      Vec3 g;
+      return junctionYaw(s.T_bodyImu_world.so3().inverse().matrix() * j.R_a0.inverse().matrix(), g);
+    }
+  }
+  return 0.0;
+}
+
 Vec3 SingleSessionProblem::hostParamOf(const PointHost& host, const Vec3& worldPt) const {
   const Vec3 ptHost = findOrDie(inertialPoses_, host.rigIndex).T_bodyImu_world.value * worldPt;
   if (!host.inverseDepth) {

@@ -67,6 +67,47 @@ double yawOf(const Mat33& R) {
 
 // ---------------------------------------------------------------------------------------------
 
+JunctionEdgeFactor::JunctionEdgeFactor(const Vec3& dp0, const Mat<4, 4>& sqrtInfo, const Vec4& e0, double yawI)
+    : dp0_(dp0), S_(sqrtInfo), e0_(e0) {
+  const double c = std::cos(yawI), s = std::sin(yawI);
+  G_ << c, s, -s, c; // Rz(-a_i)
+}
+
+Vec4 JunctionEdgeFactor::operator()(
+    const Vec4& xi,
+    const Vec4& xj,
+    Ref<Mat<4, 4>> Ji,
+    Ref<Mat<4, 4>> Jj) const {
+  const double c = std::cos(xi[0]), s = std::sin(xi[0]);
+  const Vec3 dp = xj.tail<3>() - xi.tail<3>();
+  Mat33 Rt; // Rz(-psi_i)
+  Rt << c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0;
+  const Vec3 r = Rt * dp;
+  Vec4 raw;
+  raw.head<2>() = G_ * (r.head<2>() - dp0_.head<2>());
+  raw[2] = r.z() - dp0_.z();
+  raw[3] = xj[0] - xi[0];
+  const Vec4 e = S_ * (raw + e0_);
+  if (!small_thing::isNull(Ji) || !small_thing::isNull(Jj)) {
+    // d raw / d (psi_i, p_i), d raw / d (psi_j, p_j)
+    Mat<4, 4> Ai = Mat<4, 4>::Zero(), Aj = Mat<4, 4>::Zero();
+    Ai.block<2, 1>(0, 0) = G_ * Vec2(r.y(), -r.x());
+    Ai.block<2, 3>(0, 1) = -(G_ * Rt.topRows<2>());
+    Ai.block<1, 3>(2, 1) = -Rt.row(2);
+    Ai(3, 0) = -1.0;
+    Aj.block<2, 3>(0, 1) = G_ * Rt.topRows<2>();
+    Aj.block<1, 3>(2, 1) = Rt.row(2);
+    Aj(3, 0) = 1.0;
+    if (!small_thing::isNull(Ji)) {
+      Ji = S_ * Ai;
+    }
+    if (!small_thing::isNull(Jj)) {
+      Jj = S_ * Aj;
+    }
+  }
+  return e;
+}
+
 Vec4 OdometryFactor::operator()(
     const Vec4& xi,
     const Vec4& xj,
@@ -371,6 +412,10 @@ PoseGraph::PoseGraph(const std::vector<LcNode>& nodes, const KnotLayout& layout)
   const int K = knotStates_->numKnots();
   knotVar_.value = VecX::Zero(4 * K);
   for (int k = 0; k < K; k++) {
+    if (std::find(layout.knotsWithoutPrior.begin(), layout.knotsWithoutPrior.end(), k) !=
+        layout.knotsWithoutPrior.end()) {
+      continue;
+    }
     opt_.addFactor(KnotPriorFactor(k, K, layout.rateSigma, layout.velSigma), knotVar_);
   }
 }
@@ -398,6 +443,43 @@ Vec4 PoseGraph::nodeState(int i) const {
 SE3 PoseGraph::T_world_body(int i) const {
   const Mat33 R = rotZ(yaw(i)) * nodes_[i].T_world_body.so3().matrix();
   return SE3(SO3(Eigen::Quaterniond(R).normalized()), position(i));
+}
+
+void PoseGraph::addJunction(int i, int j, const Mat<4, 4>& sqrtInfo, const Vec4& e0, double yawI) {
+  const Vec3 dp0 = nodes_[j].T_world_body.translation() - nodes_[i].T_world_body.translation();
+  const JunctionEdgeFactor f(dp0, sqrtInfo, e0, yawI);
+  if (knotStates_) {
+    opt_.addFactor(KnotPairFactor<JunctionEdgeFactor, 4>(f, knotStates_, i, j), knotVar_);
+  } else {
+    opt_.addFactor(JunctionEdgeFactor(f), vars_[i], vars_[j]);
+  }
+}
+
+void PoseGraph::addPoseFunctionEdge(
+    int i,
+    int j,
+    int dim,
+    std::function<VecX(const SE3&, const SE3&)> fn,
+    double huber) {
+  GncLoss& loss = edgeLosses_.emplace_back(huber);
+  const Mat33 R0i = nodes_[i].T_world_body.so3().matrix(), R0j = nodes_[j].T_world_body.so3().matrix();
+  if (dim == 1) {
+    const PoseFunctionEdgeFactor<1> f(std::move(fn), R0i, R0j);
+    if (knotStates_) {
+      opt_.addFactor(KnotPairFactor<PoseFunctionEdgeFactor<1>, 1>(f, knotStates_, i, j), loss, knotVar_);
+    } else {
+      opt_.addFactor(PoseFunctionEdgeFactor<1>(f), loss, vars_[i], vars_[j]);
+    }
+  } else if (dim == 3) {
+    const PoseFunctionEdgeFactor<3> f(std::move(fn), R0i, R0j);
+    if (knotStates_) {
+      opt_.addFactor(KnotPairFactor<PoseFunctionEdgeFactor<3>, 3>(f, knotStates_, i, j), loss, knotVar_);
+    } else {
+      opt_.addFactor(PoseFunctionEdgeFactor<3>(f), loss, vars_[i], vars_[j]);
+    }
+  } else {
+    throw std::invalid_argument("addPoseFunctionEdge: dimension 1 or 3");
+  }
 }
 
 // (factors are passed to addFactor as temporaries: a named one would be stored by reference)

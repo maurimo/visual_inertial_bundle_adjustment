@@ -4,6 +4,7 @@
 
 # single session, built with ark interface
 add_library(ark_single_session
+   ControlPoints.cpp
    EvalCalibration.cpp
    FactoryCalibPriors.cpp
    InertialFactors.cpp
@@ -14,10 +15,12 @@ add_library(ark_single_session
    Matcher.cpp
    OmegaPriors.cpp
    RandomWalkFactors.cpp
+   SensitivityRun.cpp
    SingleSessionAdapter.cpp
    Triangulation.cpp
    VisualFactors.cpp
    Matcher.h
+   SensitivityRun.h
    SingleSessionAdapter.h
    TrajectoryBase.h
    Triangulation.h

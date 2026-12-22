@@ -82,8 +82,42 @@ again), the gyro bias and time offsets crept from pass to pass and the scores ne
 its calibration Jacobian (exact at any size of the correction) and the frame of the covariance; with a test recipe
 for code bases derived from this one.
 
+**[Second IMU's extrinsics through its camera](imu_extrinsics_chain.md)** (`--imu-extr-parent-cam`, Aria profile
+`imu-left:camera-slam-left`). imu-left sits 7 mm from camera-slam-left, 13 cm from the body IMU across a flexing
+frame: its extrinsics become a rigid link to that camera (one variable per calibration window, the IMU extrinsics'
+prior and walk), and its pose in the body IMU is derived, $T_{IB} = T_{IC}\,T_{CB}$. Every variant of the second
+IMU's factor takes it through one wrapper (link Jacobian = extrinsics Jacobian, camera Jacobian = that times
+$\mathrm{Ad}(T_{IC})$); the cameras' model is the one-IMU model.
+
+**Coupled focal lengths of the two SLAM cameras** (`--cam-focal-couple-std D` [px], `--cam-focal-couple-rw-std Dw`
+[px/sqrt(s)], both off by default). Each camera's intrinsics are one variable per 5 s calibration window with its
+own factory prior and walk, so the two focal lengths drift independently. The first option adds, for every window
+$k$ with a variable of both cameras 0 and 1, a prior on $d_k = (f_{0,k} - f_0^{fac}) - (f_{1,k} - f_1^{fac})$ with
+information $n_k / (N D^2)$, $n_k$ the key rigs of camera 0's window (the count of the factory prior), $N = \sum n_k$:
+the windows together hold the difference of the two deviations from factory to $D$ over the recording. The second
+adds, on the window pairs and time steps $\Delta t$ of the intrinsics walk, the residual
+$((f_{0,k+1} - f_{0,k}) - (f_{1,k+1} - f_{1,k})) / (D_w \sqrt{\Delta t})$: the two focal lengths may drift, but
+together. Only the focal length (intrinsics index 0, Fisheye624) of cameras 0 and 1; nothing is added with fewer than
+two cameras or different camera models. Their costs appear in the histograms as "Cam focal-length coupling".
+
+## 4. Absolute references
+
+**[Control points](control_points.md)** (`--control-points <csv>`). Surveyed landmarks, one per visit of a control
+point, get a quadratic prior on their world position ($(p - x)/\sigma$ per surveyed axis; a missing height is
+free). They stay in world coordinates, keep every observation (no triangulation, sky or row gate) and start where
+the start trajectory triangulates them, so trajectory and landmark move together towards the survey. The scale and
+drift knots and the `--earth-rate-gps` heading prior are switched off (the survey pins frame and scale); the priors
+stay through the loop stage. Per-pass summary line and `control_points_fit.csv`.
+
+**[Sensitivity](sensitivity.md)** (`--sensitivity-out <dir>`). Diagnostic: the first-order change of the
+trajectory's heading rate and scale (and, with control points, its error against the survey) with each weight, the
+Huber radius, the observation sigma and the cutoff of the cost, by implicit differentiation at the converged
+estimate of the last pass (knots held, gauge anchored; one factorization, one adjoint solve per functional);
+per-factor contributions for `tools/viba_sens.py`.
+
 ## Device profiles
 
-The Aria-specific parts (row-time model, half-sample IMU timing, Earth rate at LaMAria's latitude) are set by
+The Aria-specific parts (row-time model, half-sample IMU timing, Earth rate at LaMAria's latitude, imu-left's
+extrinsics through camera-slam-left) are set by
 `--profile aria`, chosen automatically when the factory calibration has the Aria SLAM cameras; `generic` (e.g. TUM-VI)
 turns them off. The optimizer changes of section 1 and the loop closure apply to every device.

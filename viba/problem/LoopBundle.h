@@ -15,6 +15,7 @@
 #include <viba/problem/YawDrift.h>
 
 #include <deque>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -111,6 +112,8 @@ struct LoopPairLoss : small_thing::Loss {
     return {*w * v, *w * d, *w * dd};
   }
 };
+
+class LoopBridgeStore;
 
 class LoopObservationStore : public small_thing::FactorStoreBase, public small_thing::MatrixFreeTerm {
  public:
@@ -236,8 +239,14 @@ class LoopObservationStore : public small_thing::FactorStoreBase, public small_t
   // (tests) after linearize: adds to a dense matrix in the solver's vector order the true
   // Gauss-Newton curvature of the loop observations, and to the points' blocks the part of their
   // damping the solver's diagonal does not have (it only has `damping` there: their blocks are
-  // empty in the factorized matrix). Needs no virtual point.
+  // empty in the factorized matrix). Needs no virtual point. With bridges: theirs too.
   void addTrueHessianDense(Eigen::MatrixXd& H, double damping) const;
+
+  // the bridge factors (LoopBridgeStore): this store, the MatrixFreeTerm of the solver, passes
+  // linearize and addMatvec on to them (they have no variable of their own to eliminate)
+  void setBridges(LoopBridgeStore* bridges) {
+    bridges_ = bridges;
+  }
 
  private:
   // one linearized observation: whitened (weighted) error, the point's Jacobian, and the blocks of
@@ -282,6 +291,223 @@ class LoopObservationStore : public small_thing::FactorStoreBase, public small_t
   std::deque<LoopPairLoss> pairLosses_;
   std::vector<PointLin> lin_;
   std::vector<std::vector<VirtualLin>> vlin_;
+  LoopBridgeStore* bridges_ = nullptr;
 };
+
+// Bridge factors (--lc-bridge; LC_IMPL.md): a relative condition, computed beforehand, between the
+// IMU poses at two times t_b and t_c far apart (the two sides of a gap of tracking, joined by an
+// inertial bridge elsewhere). With (R_b, p_b), (R_c, p_c) the IMU body poses (R body -> world,
+// world z up) and R_b0, R_c0 constants (the body rotations of the start file):
+//   a_b = yaw(R_b R_b0^T), a_c = yaw(R_c R_c0^T), yaw(M) = atan2(M10 - M01, M00 + M11)
+//   barometer:  e_z   = (p_c - p_b)_z - baroDz                                    sd baroSd
+//   GPS:        e_gps = [Rz(-a_b) (p_c - p_b)_xy - d ; wrap(a_c - a_b - dpsiRel)]  information I
+// (either can be absent). A common turn about the vertical and shift of everything changes
+// nothing. The GPS term has a Huber loss on the norm of the whitened 3-vector (loss()); the
+// barometer term is plain least squares. The two body poses are those of key rigs composed with
+// constant transforms: T_world_body(t_b) = T_world_rig(B) X_b (likewise c), the rigs' TRUE poses
+// (drift knots applied: c is taken by H_B^-1 H_C over every knot interval between them, as the
+// loop observations are, so the knots stay neutral).
+// The store has role kRoleMatrixFree: cost and gradient, the curvature only through the product
+// of the PCG (LoopObservationStore passes linearize / addMatvec on): a bridge spans a long time
+// and would fill the band of the factorized matrix. Its curvature has rank <= 4 per bridge.
+// Error (whitened, before the loss): 4 rows, [A e_gps ; e_z / baroSd] with A^T A = I (rows of an
+// absent term are 0).
+struct LoopBridge {
+  small_thing::Variable<SE3>* rigB = nullptr; // T_bodyImu_world of the key rig of t_b
+  small_thing::Variable<SE3>* rigC = nullptr; // and of t_c
+  int pathB = -1, pathC = -1; // the two rigs in the drift path (-1: no knots)
+  int kLo = 0, kHi = -1; // knots between them (kHi < kLo: none)
+  SE3 X_b, X_c; // T_rig_body: the IMU body at t_b (t_c) in the frame of the key rig's variable
+  SO3 R_b0, R_c0; // body -> world, constants
+  bool hasBaro = false;
+  double baroDz = 0.0, baroSd = 1.0;
+  bool hasGps = false;
+  Vec2 d = Vec2::Zero();
+  double dpsiRel = 0.0;
+  Mat33 info = Mat33::Identity(); // (x, y, yaw)
+  std::string label;
+  // set by the store
+  Mat33 sqrtInfo = Mat33::Identity(); // A
+  std::vector<small_thing::VarBase*> vars; // rigB, rigC, knots kLo..kHi
+  std::vector<LoopObservationStore::VarKind> kinds;
+  mutable double prevCost = 0.0;
+};
+
+class LoopBridgeStore : public small_thing::FactorStoreBase, public small_thing::MatrixFreeTerm {
+ public:
+  LoopBridgeStore() : loss_(2.0) {}
+
+  void addBridge(LoopBridge&& b);
+  void setDrift(const YawDriftPath* path, const std::vector<KnotVariable*>& knots) {
+    path_ = path;
+    knots_ = knots;
+  }
+  small_thing::HuberLoss& loss() {
+    return loss_;
+  }
+  const std::vector<LoopBridge>& bridges() const {
+    return bridges_;
+  }
+
+  // the parts of one bridge at the current values (log)
+  struct State {
+    bool ok = false;
+    Vec2 eXY = Vec2::Zero(); // e_gps x, y [m]
+    double ePsi = 0.0; // e_gps yaw [rad]
+    double eZ = 0.0; // [m]
+    double gpsNorm = 0.0; // |A e_gps|
+    double cost = 0.0;
+    double aB = 0.0, aC = 0.0; // the yaws a_b, a_c [rad]
+  };
+  State state(int64_t i) const;
+
+  // whitened error (4) and its Jacobian (4 x sum of the tangent dims of b.vars)
+  // (whiten = false: the raw errors (e_x, e_y, e_psi, e_z) [m, m, rad, m] and their Jacobian, every
+  // row present whether or not the bridge has that term)
+  bool evaluate(
+      const LoopBridge& b,
+      Vec4& r,
+      Mat<4, Eigen::Dynamic>* J,
+      State* st = nullptr,
+      bool whiten = true) const;
+  // the raw errors of bridge i and their Jacobian on the registered variables of b.vars, as
+  // (solver vector offset, dim) column blocks (constant variables left out)
+  bool rawLinearization(
+      int64_t i,
+      const BaSpaCho::PermutedCoalescedAccessor& acc,
+      Vec4& e,
+      Mat<4, Eigen::Dynamic>& J,
+      std::vector<std::pair<int64_t, int>>& cols) const;
+
+  // FactorStoreBase
+  int role() const override {
+    return kRoleMatrixFree;
+  }
+  int64_t totalErrorDimensionality() const override {
+    return 4 * int64_t(bridges_.size());
+  }
+  int64_t numCosts() const override {
+    return bridges_.size();
+  }
+  bool unweightedError(int64_t i, Eigen::Ref<Eigen::VectorXd> err) const override;
+  std::optional<double> varGradHess(
+      int64_t i,
+      int v,
+      Eigen::Ref<Eigen::VectorXd> grad,
+      Eigen::Ref<Eigen::MatrixXd> hess) const override;
+  double unweightedSquaredError(int64_t i) const override;
+  double covWeightedSquaredError(int64_t i) const override {
+    return unweightedSquaredError(i);
+  }
+  std::optional<double> singleCost(int64_t i) const override;
+  small_thing::VarBase* costVar(int64_t i, int v) const override {
+    return v < int(bridges_[i].vars.size()) ? bridges_[i].vars[v] : nullptr;
+  }
+  std::string name() const override {
+    return "visual_inertial_ba::LoopBridgeStore";
+  }
+  bool verifyJacobians(
+      double epsilon,
+      double relativeTolerance,
+      double absoluteTolerance,
+      bool stopAtFirstError,
+      const small_thing::LogFunc& log) const override;
+  std::tuple<double, double, double> singleExpectedDelta(
+      int64_t k,
+      const double* stepData,
+      const BaSpaCho::PermutedCoalescedAccessor& acc) const override;
+  double computeCost(
+      bool makeComparableWithStored,
+      small_thing::CostStats* stats = nullptr,
+      dispenso::ThreadPool* threadPool = nullptr) const override;
+  double computeGradHess(
+      double* gradData,
+      const BaSpaCho::PermutedCoalescedAccessor& acc,
+      double* hessData,
+      bool updateCachedResults,
+      bool dontRetryFailed,
+      dispenso::ThreadPool* threadPool = nullptr) const override;
+  void registerVariables(
+      std::vector<int64_t>& paramSizes,
+      small_thing::TypedStore<small_thing::VariableStoreBase>& varStores) override;
+  void registerBlocks(std::unordered_set<std::pair<int64_t, int64_t>, small_thing::pair_hash>&)
+      override {}
+
+  // MatrixFreeTerm (nothing eliminated here: only the product)
+  void linearize(const BaSpaCho::PermutedCoalescedAccessor& acc, double damping) override;
+  void prepareRhs(double*) override {}
+  void correctReducedRhs(double*) override {}
+  void addMatvec(const double* v, double* out) override;
+  void backSubstitute(double*) override {}
+  // (tests) after linearize: the true Gauss-Newton curvature into a dense matrix (solver's order)
+  void addTrueHessianDense(Eigen::MatrixXd& H) const;
+
+ private:
+  void updateCache() const {
+    if (path_) {
+      cache_.update(*path_, knots_);
+    }
+  }
+  // cost of a bridge from its whitened error
+  double bridgeCost(const Vec4& r) const;
+  // the whitened error and Jacobian with the GPS rows scaled by sqrt(rho'): J^T J and J^T r are
+  // the Gauss-Newton Hessian and the gradient the store adds
+  bool weighted(const LoopBridge& b, Vec4& r, Mat<4, Eigen::Dynamic>& J, double& cost) const;
+
+  struct Lin {
+    std::vector<std::pair<int64_t, int>> cols; // (full vector offset, dim)
+    Mat<4, Eigen::Dynamic> J;
+  };
+  std::vector<LoopBridge> bridges_;
+  const YawDriftPath* path_ = nullptr;
+  std::vector<KnotVariable*> knots_;
+  mutable LoopPathCache cache_;
+  small_thing::HuberLoss loss_;
+  std::vector<Lin> lin_;
+};
+
+// raw errors (e_x, e_y [m] in the yaw frame of b, e_psi [rad], e_z [m]) of a bridge for given poses
+// T_rig_world of its two key rigs, without drift knots (on the true states this equals the
+// store's raw errors); the pose graph of the loop closure evaluates the bridges with it
+Vec4 loopBridgeRawError(const LoopBridge& b, const SE3& T_B, const SE3& T_C);
+
+namespace sensitivity {
+struct Options;
+}
+} // namespace visual_inertial_ba
+namespace small_thing {
+class Optimizer;
+}
+namespace visual_inertial_ba {
+
+// Marginal covariance of the raw bridge errors under the problem WITHOUT the bridges (every store
+// but the matrix-free ones: the open-loop problem, plus anything preconditioner-only):
+// Sigma = J H^-1 J^T, H the Gauss-Newton Hessian of opt at the current values (one factorization
+// with o.damping, then iterative refinement against the undamped H: sensitivity::Linearization),
+// J the raw 4 x n Jacobian (e_x, e_y, e_psi, e_z) of each bridge.
+struct BridgeMarginal {
+  bool ok = false;
+  Vec4 e = Vec4::Zero(); // raw errors at the current values
+  Mat<4, 4> cov = Mat<4, 4>::Zero();
+  double refineResidual = 0.0; // worst relative residual |b - H x| / |b| of the 4 solves
+  // first-order error of cov left by those residuals, max over (r, s) of |x_r . (b_s - H x_s)| /
+  // (sd_r sd_s) (cov_true - cov = J_r H^-1 res_s = x_r . res_s): the accuracy of the report, whereas
+  // the relative residual is bounded below by eps cond(H) |x| |H| / |b| and says little about it
+  double covError = 0.0;
+  double asymmetry = 0.0; // max |J_r x_s - J_s x_r| / (sd_r sd_s) before symmetrizing
+};
+// diag (optional): called with the solver-order start of a variable index (-1: not in the
+// problem), the right-hand sides, the solutions and the refinement residuals
+using BridgeCovDiag = std::function<void(
+    const std::function<int64_t(int64_t)>& startOf,
+    const std::vector<Eigen::VectorXd>& rhs,
+    const std::vector<Eigen::VectorXd>& x,
+    const std::vector<Eigen::VectorXd>& res)>;
+std::vector<BridgeMarginal> bridgeMarginalCovariances(
+    small_thing::Optimizer& opt,
+    const LoopBridgeStore& store,
+    const sensitivity::Options& o,
+    std::string* report = nullptr,
+    const BridgeCovDiag& diag = nullptr);
 
 } // namespace visual_inertial_ba

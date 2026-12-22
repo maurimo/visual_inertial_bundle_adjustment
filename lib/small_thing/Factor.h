@@ -13,6 +13,7 @@
 #include <small_thing/SoftLoss.h>
 #include <small_thing/Variable.h>
 #include <Eigen/Cholesky>
+#include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 #include <type_traits>
 #include <unordered_set>
@@ -51,6 +52,11 @@ class FactorStoreBase {
   virtual double unweightedSquaredError(int64_t) const = 0;
 
   virtual double covWeightedSquaredError(int64_t) const = 0;
+
+  // [diagnostic] precision matrix of the i-th cost into W (ErrorSize x ErrorSize); false if the store has none
+  virtual bool precisionMatrix(int64_t, Eigen::Ref<Eigen::MatrixXd>) const {
+    return false;
+  }
 
   virtual std::optional<double> singleCost(int64_t i) const = 0;
 
@@ -113,6 +119,26 @@ class FactorStoreBase {
       std::vector<int>& /* dims */,
       Eigen::VectorXd& /* wErr */,
       Eigen::MatrixXd& /* wJac */) const {
+    return false;
+  }
+
+  // [diagnostic, sensitivity analysis (viba/problem/Sensitivity.h)] Factor k at the current
+  // values, BEFORE the robust loss: the variables (non-constant ones) and their tangent dims, the
+  // whitened error A e and Jacobian A J (columns in the order of `vars`), with A^T A = W the
+  // precision matrix (A = I without one), and the loss jet (rho, rho', rho'') at s = e^T W e.
+  // A = C^-1 with C the lower Cholesky factor of W^-1: row r of A e depends on e_0..e_r only (the
+  // first block of an inertial factor, the rotation, is whitened by its own marginal covariance,
+  // the next blocks conditionally on the earlier ones). The store adds the gradient
+  // rho' (AJ)^T (Ae) and the Gauss-Newton Hessian rho' (AJ)^T (AJ). Returns false if the factor
+  // fails (or the store does not implement it).
+  virtual bool linearizeWhitened(
+      int64_t /* k */,
+      std::vector<VarBase*>& /* vars */,
+      std::vector<int>& /* dims */,
+      Eigen::VectorXd& /* wErr */,
+      Eigen::MatrixXd& /* wJac */,
+      double& /* s */,
+      Eigen::Vector3d& /* lossJet */) const {
     return false;
   }
 };
@@ -276,6 +302,16 @@ class FactorStore : public FactorStoreBase {
         [] { return 0.0; });
   }
 
+  // [diagnostic] precision matrix of the i-th cost
+  virtual bool precisionMatrix(int64_t i, Eigen::Ref<Eigen::MatrixXd> W) const override {
+    if constexpr (HasPrecisionMatrix) {
+      W = std::get<PrecisionMatrixIndex>(boundFactors[i]);
+      return true;
+    } else {
+      return false;
+    }
+  }
+
   // [opaque] cost as accounted
   virtual std::optional<double> singleCost(int64_t i) const override {
     return computeSingleCost(i, false);
@@ -360,6 +396,89 @@ class FactorStore : public FactorStoreBase {
         if (!std::get<i>(args)->isSetToConstant()) {
           const int d = std::get<i>(args)->getTangentDim();
           wJac.middleCols(col, d) = w * (Lt * std::get<i>(jacobians));
+          col += d;
+        }
+      });
+      return true;
+    });
+  }
+
+  virtual bool linearizeWhitened(
+      int64_t k,
+      std::vector<VarBase*>& vars,
+      std::vector<int>& dims,
+      Eigen::VectorXd& wErr,
+      Eigen::MatrixXd& wJac,
+      double& s,
+      Eigen::Vector3d& lossJet) const override {
+    auto& factor = std::get<0>(boundFactors[k]);
+    auto& args = std::get<1>(boundFactors[k]);
+    const auto& loss = getLoss(k);
+    return withStaticRange<0, sizeof...(Variables)>([&](auto... iWrapIndices) -> bool {
+      std::tuple<Eigen::Map<Eigen::Matrix<double, ErrorSize, Variables::TangentDimSpec>>...>
+      jacobians(Eigen::Map<Eigen::Matrix<double, ErrorSize, Variables::TangentDimSpec>>(
+          std::get<decltype(iWrapIndices)::value>(args)->isSetToConstant()
+              ? nullptr
+              : (double*)alloca(
+                    sizeof(double) * ErrorSize *
+                    std::get<decltype(iWrapIndices)::value>(args)->getTangentDim()),
+          ErrorSize,
+          std::get<decltype(iWrapIndices)::value>(args)->getTangentDim())...);
+      const RawErrorType rawErr = factor(
+          std::get<decltype(iWrapIndices)::value>(args)->value...,
+          std::get<decltype(iWrapIndices)::value>(jacobians)...);
+      if constexpr (HasOptionalErrors) {
+        if (!rawErr.has_value()) {
+          return false;
+        }
+      }
+      const ErrorType& err = unpackedOpt(rawErr);
+      s = squaredError(k, err);
+      const auto [rho, rho1, rho2] = loss.jet3(s);
+      lossJet = Eigen::Vector3d(rho, rho1, rho2);
+      using MatE = Eigen::Matrix<double, ErrorSize, ErrorSize>;
+      MatE A = MatE::Identity();
+      if constexpr (HasPrecisionMatrix) {
+        const MatE& W = std::get<PrecisionMatrixIndex>(boundFactors[k]);
+        // A = C^-1, C C^T = W^-1 (lower C): rows follow the order of the error
+        const Eigen::LDLT<MatE> ldltW(W);
+        const MatE cov = ldltW.solve(MatE::Identity());
+        const Eigen::LLT<MatE> lltCov(0.5 * (cov + cov.transpose()));
+        if (ldltW.info() == Eigen::Success && lltCov.info() == Eigen::Success &&
+            cov.allFinite()) {
+          A = lltCov.matrixL().solve(MatE::Identity());
+        } else {
+          // (W not invertible: A^T A = W with the upper Cholesky factor of W, or its eigen
+          // square root if W is not positive definite either)
+          const Eigen::LLT<MatE> lltW(W);
+          if (lltW.info() == Eigen::Success) {
+            A = lltW.matrixU();
+          } else {
+            const Eigen::SelfAdjointEigenSolver<MatE> es(W);
+            A = es.eigenvalues().cwiseMax(0.0).cwiseSqrt().asDiagonal() *
+                es.eigenvectors().transpose();
+          }
+        }
+      }
+      vars.clear();
+      dims.clear();
+      int total = 0;
+      forEach<0, sizeof...(Variables)>([&](auto iWrap) {
+        static constexpr int i = decltype(iWrap)::value;
+        if (!std::get<i>(args)->isSetToConstant()) {
+          vars.push_back(std::get<i>(args));
+          dims.push_back(std::get<i>(args)->getTangentDim());
+          total += dims.back();
+        }
+      });
+      wErr = A * err;
+      wJac.resize(ErrorSize, total);
+      int col = 0;
+      forEach<0, sizeof...(Variables)>([&](auto iWrap) {
+        static constexpr int i = decltype(iWrap)::value;
+        if (!std::get<i>(args)->isSetToConstant()) {
+          const int d = std::get<i>(args)->getTangentDim();
+          wJac.middleCols(col, d) = A * std::get<i>(jacobians);
           col += d;
         }
       });

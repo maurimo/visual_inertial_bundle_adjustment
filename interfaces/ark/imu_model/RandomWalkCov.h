@@ -20,6 +20,12 @@ Eigen::VectorXd imuCalibRandomWalkCov(
     const ImuCalibrationJacobianIndices& jacInd,
     double dtSec);
 
+// extended model settings (set from InitSettings before the factors are built)
+extern double gImuExtGSensRWVarPerSec;
+extern double gImuExtGSensPriorStd;
+extern double gImuAccelScalePriorStd;
+extern double gImuAccelNonorthPriorStd;
+
 Eigen::VectorXd imuCalibTurnonStdDev(
     const ImuNoiseModelParameters& noiseParams,
     const ImuCalibrationJacobianIndices& jacInd);

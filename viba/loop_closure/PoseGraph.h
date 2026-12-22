@@ -13,6 +13,7 @@
 #include <viba/problem/Types.h>
 
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -96,6 +97,66 @@ struct OdometryFactor {
   Vec3 dp0_;
   double wYaw_;
   Vec3 wPos_;
+};
+
+// segment-break junction edge (VI-BA's SegmentJunction factor in the pose graph's variables):
+// rows (x, y, z, psi) of the junction error of node j against node i,
+//   e = S (G [Rz(-psi_i) (p_j - p_i) - dp0; psi_j - psi_i] + e0),  G = diag(Rz(-a_i) on x, y; 1; 1)
+// with dp0 the nodes' open-loop relative position, e0 the junction's error at the open-loop states and
+// a_i its yaw of node i against its reference (yaw corrections add: yaw(Rz(psi) M) = psi + yaw(M)), so
+// that e is the junction factor's error at the corrected poses. S: the square root of the
+// junction's loop-stage information (S^T S = C^-1, C the break file's covariance). Roll and pitch are
+// not variables of the pose graph (each node keeps its own).
+struct JunctionEdgeFactor {
+  JunctionEdgeFactor(const Vec3& dp0, const Mat<4, 4>& sqrtInfo, const Vec4& e0, double yawI);
+  Vec4 operator()(const Vec4& xi, const Vec4& xj, Ref<Mat<4, 4>> Ji, Ref<Mat<4, 4>> Jj) const;
+
+  Vec3 dp0_;
+  Mat<4, 4> S_;
+  Vec4 e0_;
+  Mat22 G_;
+};
+
+// a whitened relative constraint between two nodes given as a function of their corrected poses
+// T_world_body (the bridges' GPS / barometer terms): Jacobians by central differences
+template <int E>
+struct PoseFunctionEdgeFactor {
+  using Fn = std::function<VecX(const SE3& T_world_i, const SE3& T_world_j)>;
+  PoseFunctionEdgeFactor(Fn fn, const Mat33& R0i, const Mat33& R0j)
+      : fn_(std::move(fn)), R0i_(R0i), R0j_(R0j) {}
+  static SE3 pose(const Mat33& R0, const Vec4& x) {
+    const double c = std::cos(x[0]), s = std::sin(x[0]);
+    Mat33 Rz;
+    Rz << c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0;
+    return SE3(SO3(Eigen::Quaterniond(Rz * R0).normalized()), x.template tail<3>());
+  }
+  Vec<E> eval(const Vec4& xi, const Vec4& xj) const {
+    const VecX r = fn_(pose(R0i_, xi), pose(R0j_, xj));
+    return r.head<E>();
+  }
+  Vec<E> operator()(const Vec4& xi, const Vec4& xj, Ref<Mat<E, 4>> Ji, Ref<Mat<E, 4>> Jj) const {
+    const Vec<E> e = eval(xi, xj);
+    const double h = 1e-6;
+    if (!small_thing::isNull(Ji)) {
+      for (int k = 0; k < 4; k++) {
+        Vec4 a = xi, b = xi;
+        a[k] += h;
+        b[k] -= h;
+        Ji.col(k) = (eval(a, xj) - eval(b, xj)) / (2.0 * h);
+      }
+    }
+    if (!small_thing::isNull(Jj)) {
+      for (int k = 0; k < 4; k++) {
+        Vec4 a = xj, b = xj;
+        a[k] += h;
+        b[k] -= h;
+        Jj.col(k) = (eval(xi, a) - eval(xi, b)) / (2.0 * h);
+      }
+    }
+    return e;
+  }
+  Fn fn_;
+  Mat33 R0i_, R0j_;
 };
 
 // stage-1 loop edge between nodes i (camera a) and j (camera b): the yaw of the measured relative
@@ -197,6 +258,8 @@ struct KnotLayout {
   std::vector<int> nodeRig; // node -> index into rigTimesUs (increasing)
   double rateSigma = 0.01; // knot priors at 0 [rad/s]
   double velSigma = 1.0; // [m/s]
+  // knots without that prior (the interval of a segment break: its junction edge constrains it)
+  std::vector<int> knotsWithoutPrior;
 };
 
 // node states (psi, position) and their derivatives with respect to the knots, for the current
@@ -297,6 +360,16 @@ class PoseGraph {
   void setStartKnots(const VecX& knots);
 
   void addOdometry(int i, int j, double sigmaYaw, const Vec3& sigmaPos);
+  // segment break between nodes i and j (JunctionEdgeFactor), in place of an odometry edge
+  void addJunction(int i, int j, const Mat<4, 4>& sqrtInfo, const Vec4& e0, double yawI);
+  // a whitened constraint fn(T_world_body(i), T_world_body(j)) of dimension dim (1 or 3; Huber
+  // width huber on its norm, <= 0: none); not in the GNC groups
+  void addPoseFunctionEdge(
+      int i,
+      int j,
+      int dim,
+      std::function<VecX(const SE3&, const SE3&)> fn,
+      double huber);
 
   // stage 1: one edge per pair; returns the pair's group
   int addLoopEdge(const LoopPair& pair, double sigmaYaw, double sigmaDir);
@@ -358,6 +431,7 @@ class PoseGraph {
   std::shared_ptr<KnotNodeStates> knotStates_; // Knots variant
   std::deque<small_thing::Variable<Vec3>> points_;
   std::vector<Group> groups_;
+  std::deque<GncLoss> edgeLosses_; // (of the pose-function edges)
   small_thing::Optimizer opt_;
   bool registered_ = false;
 };

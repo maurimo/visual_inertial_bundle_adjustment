@@ -610,3 +610,249 @@ TEST(MatchSource, FromLoopTracks) {
   EXPECT_TRUE(capped->matches(1000, 9000).empty());
   EXPECT_EQ(capped->partnersBefore(9000).size(), 3u);
 }
+
+// ---------------------------------------------------------------------------------------------
+// segment breaks (SegmentBreakEdge) and function edges (PoseFunctionEdge)
+
+namespace {
+
+// the scene's truth without the key rigs of (100, 125) s; the later segment (from 125 s) moved as a
+// whole by a turn of 2 deg about the vertical and a shift (5, -3, 0.4) m: the open-loop trajectory a
+// break leaves (each segment right in itself, their relative placement off). ka = rig 1000, kd = 1250.
+struct GapScene {
+  std::vector<KeyRig> truth, start;
+  int64_t ka = 1000, kd = 1250;
+};
+
+GapScene makeGapScene() {
+  const Scene& sc = scene();
+  GapScene g;
+  const SE3 M(SO3::rotZ(2.0 * M_PI / 180.0), Vec3(5.0, -3.0, 0.4));
+  for (const auto& k : sc.truth) {
+    if (k.rigIndex > g.ka && k.rigIndex < g.kd) {
+      continue;
+    }
+    g.truth.push_back(k);
+    KeyRig s = k;
+    if (k.rigIndex >= g.kd) {
+      s.T_world_body = M * k.T_world_body;
+    }
+    g.start.push_back(s);
+  }
+  return g;
+}
+
+SegmentBreakEdge gapBreak(const GapScene& g, const Vec4& sd) {
+  SegmentBreakEdge b;
+  b.rigA = g.ka;
+  b.rigD = g.kd;
+  b.sqrtInfo = sd.cwiseInverse().asDiagonal();
+  return b;
+}
+
+Errors gapErrors(const GapScene& g, const LoopClosureResult& res) {
+  std::vector<SE3> after;
+  std::vector<double> psi;
+  correctedStates(res.correction, g.start, after, psi);
+  return errorsOf(g.truth, after);
+}
+
+LoopClosureSettings gapSettings(PoseGraphVariant variant) {
+  LoopClosureSettings s;
+  s.variant = variant;
+  s.knotSec = 30.0;
+  s.loopYawSigma = 0.001;
+  s.loopDirSigma = 0.01;
+  s.odometry.yawPerSqrtSec = 1e-3;
+  s.odometry.posHPerSqrtSec = s.odometry.posVPerSqrtSec = 1e-2;
+  // (a radius the moved segment is out of: candidates across the break come only through the
+  // break's uncertainty)
+  s.candidateRadiusM = 4.0;
+  return s;
+}
+
+} // namespace
+
+// With the break (junction sd 10 m, 3 deg): the candidate search across it widens, the pairs across
+// it are verified and accepted, and the correction puts the later segment back (the junction takes
+// the move). Without it (the odometry edge across the gap as if nothing happened): no pair across, the
+// later segment stays where it was.
+TEST(PoseGraph, SegmentBreakAcrossGap) {
+  const GapScene g = makeGapScene();
+  const Scene& sc = scene();
+  std::vector<SE3> start;
+  for (const auto& k : g.start) {
+    start.push_back(k.T_world_body);
+  }
+  const Errors e0 = errorsOf(g.truth, start);
+  for (const auto variant : {PoseGraphVariant::RigPoses, PoseGraphVariant::Knots}) {
+    for (const bool withBreak : {true, false}) {
+      LoopClosureSettings s = gapSettings(variant);
+      if (withBreak) {
+        s.breaks.push_back(gapBreak(g, Vec4(10.0, 10.0, 10.0, 3.0 * M_PI / 180.0)));
+      }
+      const LoopClosureResult res = runLoopClosure(g.start, camerasOf(sc), sc.matches, nullptr, s, &std::cout);
+      ASSERT_TRUE(res.ok) << res.message;
+      int across = 0, acceptedAcross = 0;
+      for (size_t k = 0; k < res.pairs.size(); k++) {
+        const auto& p = res.pairs[k];
+        const bool x = res.nodes[p.nodeA].rigIndex <= g.ka && res.nodes[p.nodeB].rigIndex >= g.kd;
+        across += x;
+        acceptedAcross += x && (res.weights2.empty() ? res.weights1[k] : res.weights2[k]) > 0.0;
+      }
+      const Errors e1 = gapErrors(g, res);
+      std::cout << (variant == PoseGraphVariant::Knots ? "knots" : "rig poses")
+                << (withBreak ? ", with the break" : ", without it") << ": " << res.numVerified << " pairs, "
+                << across << " across the gap (" << acceptedAcross << " accepted); end yaw error " << e0.endYawDeg
+                << " -> " << e1.endYawDeg << " deg, largest position error " << e0.maxPosM << " -> " << e1.maxPosM
+                << " m" << std::endl;
+      if (withBreak) {
+        EXPECT_GE(acceptedAcross, 3);
+        EXPECT_LT(e1.endYawDeg, 0.1);
+        EXPECT_LT(e1.maxPosM, 0.3);
+        // the break's node pair: both are nodes, next to each other
+        bool both = false;
+        for (size_t n = 0; n + 1 < res.nodes.size(); n++) {
+          both |= res.nodes[n].rigIndex == g.ka && res.nodes[n + 1].rigIndex == g.kd;
+        }
+        EXPECT_TRUE(both);
+      } else {
+        // (a pair across can still fall in the 4 m radius by chance; GNC must reject it against the
+        // odometry edge)
+        EXPECT_EQ(acceptedAcross, 0);
+        EXPECT_GT(e1.maxPosM, 4.0);
+      }
+    }
+  }
+}
+
+// No pair across the break (the candidate search not widened): a function edge between rig 900 and
+// rig 1400 holding their true relative pose (x, y in the heading frame of 900, heading, z; sds
+// 5 cm / 0.05 deg / 5 cm), as the bridges' GPS and barometer terms do, places the later segment.
+TEST(PoseGraph, FunctionEdgePlacesSegment) {
+  const GapScene g = makeGapScene();
+  const Scene& sc = scene();
+  auto rel = [](const SE3& Ta, const SE3& Tb) {
+    const double a = yawOf(Ta.so3().matrix()), b = yawOf(Tb.so3().matrix());
+    const Vec3 d = Tb.translation() - Ta.translation();
+    const Vec2 f = Eigen::Rotation2Dd(-a).toRotationMatrix() * d.head<2>();
+    return Vec4(f.x(), f.y(), std::remainder(b - a, 2.0 * M_PI), d.z());
+  };
+  const Vec4 target = rel(sc.truth[900].T_world_body, sc.truth[1400].T_world_body);
+  for (const auto variant : {PoseGraphVariant::RigPoses, PoseGraphVariant::Knots}) {
+    LoopClosureSettings s = gapSettings(variant);
+    s.breaks.push_back(gapBreak(g, Vec4(10.0, 10.0, 10.0, 3.0 * M_PI / 180.0)));
+    s.breakGateSigmas = 0.0;
+    PoseFunctionEdge gps, baro;
+    gps.rigA = baro.rigA = 900;
+    gps.rigB = baro.rigB = 1400;
+    gps.dim = 3;
+    gps.huber = 1e9;
+    gps.label = "gps";
+    gps.residual = [&](const SE3& Ta, const SE3& Tb) -> VecX {
+      const Vec4 e = rel(Ta, Tb) - target;
+      return Vec3(e[0] / 0.05, e[1] / 0.05, e[2] / (0.05 * M_PI / 180.0));
+    };
+    baro.dim = 1;
+    baro.label = "baro";
+    baro.residual = [&](const SE3& Ta, const SE3& Tb) -> VecX {
+      return VecX::Constant(1, (rel(Ta, Tb)[3] - target[3]) / 0.05);
+    };
+    // control: the same without the function edges (a chance pair across the break, if any, does not
+    // place the segment)
+    const LoopClosureResult res0 = runLoopClosure(g.start, camerasOf(sc), sc.matches, nullptr, s, &std::cout);
+    ASSERT_TRUE(res0.ok) << res0.message;
+    const Errors e0 = gapErrors(g, res0);
+    for (size_t k = 0; k < res0.pairs.size(); k++) {
+      const auto& p = res0.pairs[k];
+      if (res0.nodes[p.nodeA].rigIndex <= g.ka && res0.nodes[p.nodeB].rigIndex >= g.kd) {
+        std::cout << "control: pair across " << res0.nodes[p.nodeA].rigIndex << " - " << res0.nodes[p.nodeB].rigIndex
+                  << " weight " << (res0.weights2.empty() ? res0.weights1[k] : res0.weights2[k]) << std::endl;
+      }
+    }
+    std::cout << "control: end yaw error " << e0.endYawDeg << " deg, largest position error " << e0.maxPosM << " m"
+              << std::endl;
+    s.functionEdges = {gps, baro};
+    const LoopClosureResult res = runLoopClosure(g.start, camerasOf(sc), sc.matches, nullptr, s, &std::cout);
+    ASSERT_TRUE(res.ok) << res.message;
+    int across = 0;
+    for (const auto& p : res.pairs) {
+      across += res.nodes[p.nodeA].rigIndex <= g.ka && res.nodes[p.nodeB].rigIndex >= g.kd;
+    }
+    const Errors e1 = gapErrors(g, res);
+    std::cout << (variant == PoseGraphVariant::Knots ? "knots" : "rig poses") << ": " << across
+              << " pairs across the gap; without the function edges largest position error " << e0.maxPosM
+              << " m; with them end yaw error " << e1.endYawDeg << " deg, largest position error " << e1.maxPosM
+              << " m" << std::endl;
+    EXPECT_GT(e0.maxPosM, 4.0);
+    EXPECT_LT(e1.endYawDeg, 0.15);
+    EXPECT_LT(e1.maxPosM, 0.4);
+  }
+}
+
+// Jacobians of the junction and the function edges, nodes and knots away from 0
+TEST(PoseGraph, BreakEdgeJacobians) {
+  const GapScene g = makeGapScene();
+  const Scene& sc = scene();
+  LoopClosureSettings s = gapSettings(PoseGraphVariant::RigPoses);
+  s.stage2 = false;
+  s.breaks.push_back(gapBreak(g, Vec4(10.0, 10.0, 10.0, 3.0 * M_PI / 180.0)));
+  const LoopClosureResult res = runLoopClosure(g.start, camerasOf(sc), sc.matches, nullptr, s, nullptr);
+  ASSERT_TRUE(res.ok) << res.message;
+  int na = -1;
+  for (size_t n = 0; n < res.nodes.size(); n++) {
+    if (res.nodes[n].rigIndex == g.ka) {
+      na = int(n);
+    }
+  }
+  ASSERT_GE(na, 0);
+  std::mt19937 gen(29);
+  std::normal_distribution<double> N(0.0, 1.0);
+  Mat<4, 4> S = Mat<4, 4>::Identity();
+  for (int r = 0; r < 4; r++) {
+    for (int c = r; c < 4; c++) {
+      S(r, c) += 0.3 * N(gen);
+    }
+  }
+  const Vec4 e0(0.3, -0.2, 0.1, 0.01);
+  for (const auto variant : {PoseGraphVariant::RigPoses, PoseGraphVariant::Knots}) {
+    std::unique_ptr<PoseGraph> pg;
+    if (variant == PoseGraphVariant::Knots) {
+      KnotLayout L;
+      for (const auto& r : g.start) {
+        L.rigTimesUs.push_back(r.timestampUs);
+        L.rigPos.push_back(r.T_world_body.translation());
+      }
+      L.knotTimeSec = {0.0, 50.0, 100.0, 125.0, 170.0, 200.0};
+      L.knotsWithoutPrior = {2};
+      L.nodeRig = res.nodeRig;
+      pg = std::make_unique<PoseGraph>(res.nodes, L);
+      VecX k(pg->knots().size());
+      for (int n = 0; n < k.size(); n++) {
+        k[n] = n % 4 == 0 ? 3e-4 * N(gen) : 3e-3 * N(gen);
+      }
+      pg->setStartKnots(k);
+    } else {
+      pg = std::make_unique<PoseGraph>(res.nodes);
+      std::vector<double> yaw;
+      std::vector<Vec3> pos;
+      for (int n = 0; n < pg->numNodes(); n++) {
+        yaw.push_back(0.02 * N(gen));
+        pos.push_back(pg->position(n) + 0.2 * Vec3(N(gen), N(gen), N(gen)));
+      }
+      pg->setStart(yaw, pos);
+    }
+    pg->addJunction(na, na + 1, S, e0, 0.004);
+    pg->addPoseFunctionEdge(1, na + 3, 3, [](const SE3& Ta, const SE3& Tb) -> VecX {
+      const Vec3 d = Ta.so3().inverse() * (Tb.translation() - Ta.translation());
+      return Vec3(d.x() * 2.0, d.y() - 1.0, std::sin(yawOf((Ta.so3().inverse() * Tb.so3()).matrix())) * 10.0);
+    }, 0.0);
+    std::string failures;
+    const bool ok = pg->optimizer().verifyJacobians(1e-7, 2e-3, 1e-3, false, [&](const std::string& m) {
+      if (m.find("FAILED") != std::string::npos) {
+        failures += m;
+      }
+    });
+    EXPECT_TRUE(ok) << (variant == PoseGraphVariant::Knots ? "knots\n" : "rig poses\n") << failures;
+  }
+}

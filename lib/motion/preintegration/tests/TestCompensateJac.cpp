@@ -161,3 +161,93 @@ TEST(TestCompensateJac, CalibJac) {
 
   // std::cout << "Imu Calib Jacobian Delta:\n" << measJacMaxDelta << std::endl;
 }
+
+// extended model (branch imu_model_ext, as RustyCraft's test_jacobians_with_nonlinearity_orders):
+// gyro g-sensitivity, accel axes offsets and non-linearity, alone and together, against numeric
+// Jacobians (calibration and measurement)
+static void checkExtended(const ImuCalibrationOptions& estOpts, const char* label) {
+  std::mt19937 g(7);
+  ImuCalibrationJacobianIndices jacInd(estOpts);
+  const int n = estOpts.errorStateSize();
+  MatX jacMaxDelta = MatX::Zero(6, n);
+  Mat66 measJacMaxDelta = Mat66::Zero();
+  double compMaxDelta = 0;
+
+  for (int q = 0; q < 10; q++) {
+    ImuMeasurementModelParameters imuParams = factoryImuParams();
+    if (q > 0) {
+      // random linear calibration, and random extended terms of realistic-to-large size
+      VecX d = randVecX(n, g) * 0.05;
+      boxPlus(imuParams, jacInd, d);
+      imuParams.gyroGSensitivity = randVec<Mat3>(g) * 1e-3;
+      imuParams.accelAxesOffsetM = randVec<Eigen::Matrix<double, 3, 2>>(g) * 1e-2;
+      imuParams.gyroNonLinearity = randVec<Eigen::Matrix<double, 3, 2>>(g) * 1e-2;
+      imuParams.accelNonLinearity = randVec<Eigen::Matrix<double, 3, 2>>(g) * 1e-3;
+    }
+    for (int i = 0; i < 40; i++) {
+      SignalStatistics rawGyro{.averageSignal = randVec<Vec3>(g), .rate = randVec<Vec3>(g)};
+      SignalStatistics rawAccel{.averageSignal = randVec<Vec3>(g) * 5.0, .rate = randVec<Vec3>(g)};
+
+      MatX numJac(6, n), anlJac(6, n);
+      Mat66 numMeasJac, anlMeasJac;
+      Vec3 gyroN, accelN, gyroA, accelA;
+      getCompensatedImuMeasurementAndNumericJac(
+          imuParams, rawGyro, rawAccel, gyroN, accelN, jacInd, numJac, numMeasJac);
+      getCompensatedImuMeasurementAndJac(
+          imuParams, rawGyro, rawAccel, gyroA, accelA, jacInd, anlJac, anlMeasJac);
+
+      compMaxDelta = std::max({compMaxDelta, (gyroN - gyroA).norm(), (accelN - accelA).norm()});
+      jacMaxDelta = (numJac - anlJac).cwiseAbs().cwiseMax(jacMaxDelta);
+      measJacMaxDelta = (numMeasJac - anlMeasJac).cwiseAbs().cwiseMax(measJacMaxDelta);
+    }
+  }
+  std::cout << label << ": Imu Calib Jacobian Delta:\n"
+            << printableImuCalibJacDelta(
+                   jacMaxDelta, jacInd, {{"gyro", 0, 3}, {"accel", 3, 3}}, false, 2e-5);
+  std::cout << label << ": Imu Measurement Jacobian Delta:\n"
+            << printableImuMeasJacDelta(
+                   measJacMaxDelta, {{"gyro", 0, 3}, {"accel", 3, 3}}, false, 2e-5);
+  EXPECT_LT(compMaxDelta, 1e-10) << label;
+  EXPECT_NEAR(jacMaxDelta.cwiseAbs().maxCoeff(), 0, 2e-5) << label;
+  EXPECT_NEAR(measJacMaxDelta.cwiseAbs().maxCoeff(), 0, 2e-5) << label;
+}
+
+TEST(TestCompensateJac, CalibJacExtended) {
+  auto base = ImuCalibrationOptions::allExceptTimeOffsets();
+  {
+    auto o = base;
+    o.gyroGSensitivity = true;
+    checkExtended(o, "g-sensitivity");
+  }
+  {
+    auto o = base;
+    o.accelAxesOffset = true;
+    checkExtended(o, "axes offsets");
+  }
+  for (int ords = 1; ords <= 2; ords++) {
+    auto o = base;
+    o.gyroNonLinearityOrds = o.accelNonLinearityOrds = ords;
+    checkExtended(o, ords == 1 ? "non-linearity x^2" : "non-linearity x^2 x^3");
+  }
+  {
+    auto o = base;
+    o.gyroGSensitivity = o.accelAxesOffset = true;
+    o.gyroNonLinearityOrds = o.accelNonLinearityOrds = 2;
+    checkExtended(o, "all extended");
+  }
+  {
+    auto o = ImuCalibrationOptions(true);
+    o.gyroGSensitivity = o.accelAxesOffset = true;
+    o.gyroNonLinearityOrds = o.accelNonLinearityOrds = 2;
+    ImuCalibrationJacobianIndices j(o);
+    EXPECT_EQ(j.getErrorStateSize(), ImuCalibrationJacobianIndices::kMaxCalibrationStateSize);
+    // boxPlus / boxMinus round trip on every state
+    std::mt19937 g(3);
+    ImuMeasurementModelParameters a = factoryImuParams(), b = a;
+    VecX d = randVecX(o.errorStateSize(), g) * 1e-3;
+    boxPlus(b, j, d);
+    VecX r(o.errorStateSize());
+    boxMinus(b, a, j, r);
+    EXPECT_LT((r - d).cwiseAbs().maxCoeff(), 1e-9);
+  }
+}
