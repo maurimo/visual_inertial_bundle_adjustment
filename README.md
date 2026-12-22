@@ -41,6 +41,8 @@ imu_noise.json             # (optional) IMU noise model per IMU label, overridin
 ```
 
 Notes on the formats:
+* `session_observations.csv` can be replaced by the raw observation log of a causal estimator, read directly with
+  `--raw-obs` ([docs/raw_observation_log.md](docs/raw_observation_log.md)).
 * `session_observations.csv`: the column `capture_timestamp_ns` holds **microseconds** (as the tracking timestamps
   of the trajectory and online calibration). The name is kept for compatibility.
 * `imu_noise.json`, example (scalars apply to all three axes, arrays give per-axis values):

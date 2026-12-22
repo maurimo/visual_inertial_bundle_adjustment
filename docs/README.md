@@ -115,6 +115,11 @@ Huber radius, the observation sigma and the cutoff of the cost, by implicit diff
 estimate of the last pass (knots held, gauge anchored; one factorization, one adjoint solve per functional);
 per-factor contributions for `tools/viba_sens.py`.
 
+## Input
+
+**[Raw observation log](raw_observation_log.md)** (`--raw-obs`). The observations of a causal estimator read from the
+log it writes, with its use codes, instead of a converted csv copy; same weights, same problem.
+
 ## Device profiles
 
 The Aria-specific parts (row-time model, half-sample IMU timing, Earth rate at LaMAria's latitude, imu-left's

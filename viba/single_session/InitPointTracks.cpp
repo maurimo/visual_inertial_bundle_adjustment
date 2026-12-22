@@ -136,6 +136,9 @@ void SingleSessionAdapter::initPointsFromObservations() {
   // left), the file's ids met in the input (to list the others)
   int64_t seedTracks = 0, seedObs = 0, seedProjDropped = 0, seedTracksDropped = 0;
   std::unordered_set<int64_t> seedIdsMet;
+  // tie tracks: tried, triangulated, not triangulated; observations offered, kept, kept beyond the ordinary gate,
+  // dropped (behind the camera, outside the image model, beyond tieGatePx_)
+  int64_t tieTried = 0, tieDone = 0, tieShort = 0, tieObs = 0, tieKept = 0, tieBeyond = 0, tieDropped = 0;
   for (auto [ptId, ptIndex] : matcher_.pointIdToPointIndex) {
     XR_CHECK_LT(ptIndex, matcher_.pointIndexToObsIndices.size());
     filterPointObservations(filteredObsIndices, matcher_.pointIndexToObsIndices[ptIndex]);
@@ -200,6 +203,12 @@ void SingleSessionAdapter::initPointsFromObservations() {
         continue;
       }
     }
+    const bool isTie = fData_.tiePointIds.count(ptId) > 0;
+    if (isTie && !filteredObsIndices.empty()) {
+      tieTried++;
+      tieObs += filteredObsIndices.size();
+      tieShort += int64_t(filteredObsIndices.size()) < triangMinInliers_;
+    }
     if (int64_t(filteredObsIndices.size()) < triangMinInliers_) {
       skippedTracks += !filteredObsIndices.empty(); // some observations, but still too short track
       filteredObsIndices.clear();
@@ -210,6 +219,42 @@ void SingleSessionAdapter::initPointsFromObservations() {
     totalObs += filteredObsIndices.size();
 
     auto maybeTriangulationResult = triangulatePoint(filteredObsIndices, ptId + kSeedOffset);
+    if (maybeTriangulationResult && isTie) {
+      // The visits of a tie track are minutes apart: where the start trajectory has drifted between them, the point
+      // fits one visit, and the ordinary gate would silently cut the track down to it, which is the part that
+      // carries no tie. So the gate here is a separate one, by default none.
+      auto& kept = maybeTriangulationResult->inlierObservationIndices;
+      kept.clear();
+      for (const auto obsIndex : filteredObsIndices) {
+        const auto& procObs = fData_.trackingObservations[obsIndex];
+        const int64_t rigIndex = findOrDie(matcher_.timestampToRigIndex, procObs.captureTimestampUs);
+        const int64_t cameraIndex = procObs.cameraIndex;
+        const SE3 T_bodyImu_world = triangulation::kModelRollingShutter
+            ? prob_.T_bodyImu_world_atImageRow(rigIndex, cameraIndex, procObs.projectionBaseRes[1])
+            : prob_.inertialPose(rigIndex).T_bodyImu_world.value;
+        const SE3 T_cam_world = prob_.T_Cam_BodyImu(rigIndex, cameraIndex).var.value * T_bodyImu_world;
+        Vec2 imgPt;
+        if (!prob_.cameraModel(rigIndex, cameraIndex)
+                 .var.value.project(T_cam_world * maybeTriangulationResult->point, imgPt)) {
+          tieDropped++;
+          continue;
+        }
+        const double error = (imgPt - procObs.projectionBaseRes.cast<double>()).norm();
+        if (tieGatePx_ > 0.0 && !(error < tieGatePx_)) {
+          tieDropped++;
+          continue;
+        }
+        tieBeyond += error >= triangInlierPx_;
+        kept.push_back(obsIndex);
+      }
+      if (int64_t(kept.size()) < triangMinInliers_) {
+        tieDropped += kept.size();
+        maybeTriangulationResult.reset();
+      } else {
+        tieDone++;
+        tieKept += kept.size();
+      }
+    }
     if (maybeTriangulationResult) {
       const SkyMeasure sky = skyMeasure(
           maybeTriangulationResult->point, maybeTriangulationResult->inlierObservationIndices);
@@ -238,6 +283,15 @@ void SingleSessionAdapter::initPointsFromObservations() {
     filteredObsIndices.clear();
   }
   controlPointsCheckAndLog();
+  if (verbosity_ != Muted && !fData_.tiePointIds.empty()) {
+    XR_LOGI(
+        "Tie tracks: {} in the input, {} with observations at used key rigs ({} observations), {} made into landmarks "
+        "with {} observations ({} of them beyond the ordinary gate of {} px), {} observations dropped (projection "
+        "failed{}); {} tracks lost: {} too short, {} not triangulated (all counts before the sky filter)",
+        fData_.tiePointIds.size(), tieTried, tieObs, tieDone, tieKept, tieBeyond, triangInlierPx_, tieDropped,
+        tieGatePx_ > 0.0 ? fmt::format(", or beyond {} px", tieGatePx_) : std::string(), tieTried - tieDone, tieShort,
+        tieTried - tieDone - tieShort);
+  }
   if (verbosity_ != Muted && !pointInitById_.empty()) {
     std::vector<int64_t> missing;
     for (const auto& [id, _] : pointInitById_) {

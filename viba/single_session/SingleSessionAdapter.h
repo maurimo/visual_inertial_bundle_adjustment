@@ -560,6 +560,7 @@ class SingleSessionAdapter {
   std::map<double, std::unique_ptr<SoftLossType>> visualFamilyLosses_;
   double triangInlierPx_ = 2.5;
   int triangMinInliers_ = 3;
+  double tieGatePx_ = 0.0;
   double camIntrFactoryNonFocalInfl_ = 1.0;
   std::vector<int> camIntrFactoryFreeIdx_;
   double camIntrFactoryFreeInfl_ = 1.0; // (1213b) --cam-intr-fprio-free-infl

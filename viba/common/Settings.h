@@ -81,6 +81,9 @@ struct InitSettings {
   // re-triangulation at each pass: inlier threshold [px] of the second refinement and minimum inliers per track
   double triangInlierPx = 2.5;
   int triangMinInliers = 3;
+  // tie tracks (--raw-obs-ties): gate [px] in place of triangInlierPx on the observations kept after the
+  // triangulation; 0: none, every observation that projects is kept and the robust loss judges it
+  double tieGatePx = 0.0;
 
   // how point variables are expressed: "world", or in a host rig (the rig of the middle observation
   // of the track) as "host" (position), "hostinv" (inverse depth), "hostmix" (inverse depth for the

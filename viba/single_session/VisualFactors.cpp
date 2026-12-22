@@ -731,8 +731,12 @@ void SingleSessionAdapter::plsInit(const InitSettings& s) {
   plsSmearPx_[1] = s.plsSmearPx;
 
   // kinds of the observations: one line per observation, `frame, id, camera, kind`
+  // (a raw observation log brings its own)
+  const bool kindsFromLog = !fData_.trackingObservationKinds.empty();
   plsKinds_.clear();
-  {
+  if (kindsFromLog) {
+    plsKinds_ = fData_.trackingObservationKinds;
+  } else {
     std::ifstream in(dir / "obs_kinds.csv");
     std::string line;
     while (std::getline(in, line)) {
@@ -756,7 +760,9 @@ void SingleSessionAdapter::plsInit(const InitSettings& s) {
         s.plsRowUs,
         plsSmearPx_[1],
         plsSmearPx_[0],
-        plsKinds_.empty() ? "unknown (all taken as photometric)" : "from obs_kinds.csv");
+        plsKinds_.empty() ? "unknown (all taken as photometric)"
+            : kindsFromLog  ? "from the raw observation log"
+                            : "from obs_kinds.csv");
   }
 }
 

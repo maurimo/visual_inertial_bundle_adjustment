@@ -31,7 +31,13 @@ add_library(point_observation
    point_observation/PointObservationReader.h
    point_observation/PointObservationWriter.cpp
    point_observation/PointObservationWriter.h
+   point_observation/RawObservationLog.cpp
+   point_observation/RawObservationLog.h
 )
+# the weights of a raw observation log must not depend on the target's fused multiply-add
+if(NOT MSVC)
+    set_source_files_properties(point_observation/RawObservationLog.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 set_property(TARGET point_observation PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_include_directories(point_observation PUBLIC ".")
 target_link_libraries(point_observation PRIVATE csv_reader)

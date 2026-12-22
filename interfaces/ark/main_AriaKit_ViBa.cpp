@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -2177,6 +2178,56 @@ static bool runLoopBundle(
   return true;
 }
 
+// --raw-obs ...: the observations from a causal estimator's raw log (docs/raw_observation_log.md)
+static RawObservationLogSettings gRawObs;
+// --obs-checksum, --dump-observations: the observation list as loaded
+static bool gObsChecksum = false;
+static std::string gObsDump;
+
+static void reportObservations(const SessionData& fData) {
+  if (!gObsChecksum && gObsDump.empty()) {
+    return;
+  }
+  uint64_t hash = 14695981039346656037ull; // FNV-1a over the values, in order
+  const auto add = [&hash](const auto& value) {
+    unsigned char bytes[sizeof(value)];
+    std::memcpy(bytes, &value, sizeof(value));
+    for (const unsigned char b : bytes) {
+      hash = (hash ^ b) * 1099511628211ull;
+    }
+  };
+  std::ofstream out;
+  if (!gObsDump.empty()) {
+    out.open(gObsDump);
+    out << "point_id,t_us,camera,x,y,h00,h01,h10,h11,kind\n";
+  }
+  for (size_t i = 0; i < fData.trackingObservations.size(); i++) {
+    const auto& o = fData.trackingObservations[i];
+    add(o.pointId);
+    add(o.captureTimestampUs);
+    add(o.cameraIndex);
+    for (int k = 0; k < 2; k++) {
+      add(o.projectionBaseRes[k]);
+    }
+    for (int k = 0; k < 4; k++) {
+      add(o.sqrtH_BaseRes(k / 2, k % 2));
+    }
+    if (out.is_open()) {
+      const auto& h = o.sqrtH_BaseRes;
+      out << fmt::format(
+          "{},{},{},{:.9g},{:.9g},{:.9g},{:.9g},{:.9g},{:.9g},{}\n",
+          o.pointId, o.captureTimestampUs, o.cameraIndex, o.projectionBaseRes.x(), o.projectionBaseRes.y(),
+          h(0, 0), h(0, 1), h(1, 0), h(1, 1),
+          fData.trackingObservationKinds.empty() ? -1 : int(fData.trackingObservationKinds[i]));
+    }
+  }
+  std::cout << fmt::format(
+                   "Observation list: {} observations, checksum {:016x} (ids, times, cameras, pixels, sqrtH; in order)",
+                   fData.trackingObservations.size(),
+                   hash)
+            << std::endl;
+}
+
 static int runPass(
     const InitSettings& initSettings,
     const OptimizerSettings& optSettings,
@@ -2188,7 +2239,8 @@ static int runPass(
     visual_inertial_ba::Vec3* earthRateOut) {
   std::cout << "Loading..." << std::endl;
   SessionData fData;
-  fData.load(filterPathIn, /* loadImuMeasurements = */ true);
+  fData.load(filterPathIn, /* loadImuMeasurements = */ true, /* verbose = */ true, &gRawObs);
+  reportObservations(fData);
   adjustImuTimeOffsets(fData, initSettings);
 
   std::cout << "Building indices..." << std::endl;
@@ -2804,6 +2856,105 @@ int main(int argc, const char* argv[]) {
       "whitened error, and the precision matrix W (upper triangle, row-major) where the store has one");
   app.add_option("-i,--input-dir", filterPathIn, "input folder path")->required();
   app.add_option("-o,--output-dir", outputsDir, "Output folder path");
+  const char* rawGroup = "Raw observation log (docs/raw_observation_log.md)";
+  auto* rawLog =
+      app.add_option(
+             "--raw-obs",
+             gRawObs.log,
+             "Observations from a causal estimator's raw log ('frame id camera px py kind code [h00 h01 h11]', text or "
+             ".zst) in place of session_observations.csv and obs_kinds.csv of the input folder (default: off)")
+          ->check(CLI::ExistingFile)
+          ->group(rawGroup);
+  auto* rawFrames =
+      app.add_option(
+             "--raw-obs-frames",
+             gRawObs.frameTable,
+             "Frame table of the log: 'frame t_ns line_causal line_smoothed [skip_cameras [keep]]' (required)")
+          ->check(CLI::ExistingFile)
+          ->needs(rawLog)
+          ->group(rawGroup);
+  auto* rawFocal =
+      app.add_option(
+             "--raw-obs-focal",
+             gRawObs.idealFocal,
+             "Focal [px] of the ideal image plane on which the estimator whitens its residuals (required)")
+          ->check(CLI::PositiveNumber)
+          ->needs(rawLog)
+          ->group(rawGroup);
+  rawLog->needs(rawFrames)->needs(rawFocal);
+  app.add_option("--raw-obs-sigma-px", gRawObs.sigmaPx, "Sigma [px] of an observation on that plane (default: 0.3)")
+      ->check(CLI::PositiveNumber)
+      ->needs(rawLog)
+      ->group(rawGroup);
+  app.add_flag(
+         "--raw-obs-used-only",
+         gRawObs.usedOnly,
+         "Only the observations the estimator used: code 1 (linearized) or 4 (in its window at the end) (default: "
+         "every row)")
+      ->needs(rawLog)
+      ->group(rawGroup);
+  app.add_option(
+         "--raw-obs-every",
+         gRawObs.every,
+         "Only the frames whose line in the causal trajectory (third column of the frame table, from 0) is a multiple "
+         "of this, and the frames the table marks 'keep' (default: 1)")
+      ->check(CLI::PositiveNumber)
+      ->needs(rawLog)
+      ->group(rawGroup);
+  auto* rawSkip = app.add_option(
+         "--raw-obs-skip-ids",
+         gRawObs.skipIds,
+         "Point ids to leave out: one per line, or a tie log (second field of its lines of 6 fields); text or .zst")
+      ->check(CLI::ExistingFile)
+      ->needs(rawLog)
+      ->group(rawGroup);
+  app.add_option(
+         "--raw-obs-min-rigs",
+         gRawObs.minRigs,
+         "Only the points seen in at least this many key rigs (default: 1)")
+      ->check(CLI::PositiveNumber)
+      ->needs(rawLog)
+      ->group(rawGroup);
+  auto* rawTies =
+      app.add_option(
+             "--raw-obs-ties",
+             gRawObs.ties,
+             "Tie tracks ('track frame cam px py sigma role code ...', text or .zst): one landmark per track, seen in an "
+             "old frame (role 1) and again later (role 0), added to the observations of the log; needs "
+             "--raw-obs-skip-ids, as the log holds the same measurements under other ids (default: off)")
+          ->check(CLI::ExistingFile)
+          ->needs(rawLog)
+          ->needs(rawSkip)
+          ->group(rawGroup);
+  app.add_option(
+         "--raw-obs-tie-sigma-factor",
+         gRawObs.tieSigmaFactor,
+         "Factor on the sigma of the tie rows (default: 1.45)")
+      ->check(CLI::PositiveNumber)
+      ->needs(rawTies)
+      ->group(rawGroup);
+  app.add_flag(
+         "--raw-obs-tie-used-only",
+         gRawObs.tieUsedOnly,
+         "Of the tie rows only those the estimator used: role 1, and role 0 with code 1 or 4 (default: every row)")
+      ->needs(rawTies)
+      ->group(rawGroup);
+  app.add_option(
+         "--raw-obs-tie-gate-px",
+         initSettings.tieGatePx,
+         "Drop the observations of a tie track farther than this from its triangulated point, in place of "
+         "--triang-inlier-px (default: 0, none: the robust loss judges them)")
+      ->check(CLI::NonNegativeNumber)
+      ->needs(rawTies)
+      ->group(rawGroup);
+  app.add_flag(
+      "--obs-checksum",
+      gObsChecksum,
+      "Diagnostic: print the number and a checksum of the observations as loaded, from either source");
+  app.add_option(
+      "--dump-observations",
+      gObsDump,
+      "Diagnostic: write the observations as loaded to this csv file (last pass wins) and print the checksum");
   app.add_option("--rig-start", rigIndexStart, "Index of starting rig in recording");
   app.add_option("--rig-end", rigIndexEnd, "Index of ending rig in recording");
   app.add_option(
@@ -2838,6 +2989,13 @@ int main(int argc, const char* argv[]) {
   }
   if (gSens.outDir.empty() && (gSens.groupsExt || gSens.noFactorsCsv)) {
     std::cerr << "--sensitivity-groups-ext and --sensitivity-no-factors-csv need --sensitivity-out" << std::endl;
+    return 1;
+  }
+
+  gRawObs.numThreads = static_cast<int>(optSettings.numThreads);
+  if (gRawObs.enabled() && gLc.jointPasses > 0) {
+    std::cerr << "--raw-obs: not with --lc-joint-passes, which adds the loop tracks to session_observations.csv"
+              << std::endl;
     return 1;
   }
 

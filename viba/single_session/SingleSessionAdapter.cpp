@@ -185,6 +185,7 @@ void SingleSessionAdapter::initAllVariablesAndFactors(
   }
   triangInlierPx_ = s.triangInlierPx;
   triangMinInliers_ = s.triangMinInliers;
+  tieGatePx_ = s.tieGatePx;
   camIntrFactoryNonFocalInfl_ = s.camIntrFactoryNonFocalInfl;
   fprioFirstWindowOnly_ = s.fprioFirstWindowOnly;
   camIntrFactoryFreeInfl_ = s.camIntrFactoryFreeInfl;

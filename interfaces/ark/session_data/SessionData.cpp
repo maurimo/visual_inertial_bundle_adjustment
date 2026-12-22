@@ -13,9 +13,11 @@
 #include <aria_io/AriaCalibrationJson.h>
 #include <aria_io/MpsReaders.h>
 #include <session_data/ImuCalibConversion.h>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <unordered_set>
 
 #define DEFAULT_LOG_CHANNEL "ViBa::SessionData"
 #include <logging/Checks.h>
@@ -32,6 +34,48 @@ constexpr const char* kPointObservations = "session_observations.csv";
 constexpr const char* kImuSamplesPattern = "imu_samples_{}.csv";
 constexpr const char* kOpenLoopTrajectory = "open_loop_trajectory.csv";
 constexpr const char* kImuNoise = "imu_noise.json"; // optional
+
+constexpr const char* kRgbCameraLabel = "camera-rgb";
+
+// Cameras of the tracking observations, for the weights of a raw observation log: the factory intrinsics as the file
+// has them (at the resolution of the observations). The estimator that writes the log gives the residuals of its
+// SLAM cameras weight 1 and those of the RGB camera, tracked on the image at half size, the weight
+// f_rgb / (2 idealFocal): the same sigma in pixels of the tracked images.
+static std::vector<RawObservationCamera> rawObservationCameras(
+    const std::filesystem::path& factoryPath,
+    const std::vector<std::string>& serialNumbers,
+    double idealFocal) {
+  std::ifstream ifs(factoryPath);
+  const auto json = nlohmann::json::parse(ifs);
+  std::vector<RawObservationCamera> cameras;
+  for (const auto& serial : serialNumbers) {
+    const nlohmann::json* found = nullptr;
+    for (const auto& cam : json.at("CameraCalibrations")) {
+      if (cam.at("SerialNumber").get<std::string>() == serial) {
+        found = &cam;
+      }
+    }
+    if (found == nullptr) {
+      throw std::runtime_error(fmt::format("{}: no camera with serial number {}", factoryPath.string(), serial));
+    }
+    const auto model = found->at("Projection").at("Name").get<std::string>();
+    const auto params = found->at("Projection").at("Params").get<std::vector<double>>();
+    RawObservationCamera cam;
+    if ((model != "FisheyeRadTanThinPrism" && model != "Fisheye624") || params.size() != cam.params.size()) {
+      throw std::runtime_error(fmt::format(
+          "raw observation log: camera {} has model {} with {} parameters, Fisheye624 with 15 expected",
+          serial,
+          model,
+          params.size()));
+    }
+    std::copy(params.begin(), params.end(), cam.params.begin());
+    if (found->at("Label").get<std::string>() == kRgbCameraLabel) {
+      cam.weight = cam.params[0] / (2.0 * idealFocal);
+    }
+    cameras.push_back(cam);
+  }
+  return cameras;
+}
 
 // Sets the fields present in the json object, eg {"accel_sample_variance": 1.5e-3, ...}
 // (a scalar is applied to all the field's components, an array must have the field's length:
@@ -108,7 +152,8 @@ CameraModelParam CalibrationState::getConvertedCameraModelParam(int cameraIndex)
 void SessionData::load(
     const std::filesystem::path& sessDataPath,
     bool loadImuMeasurements,
-    bool verbose) {
+    bool verbose,
+    const RawObservationLogSettings* rawObs) {
   // load slam info - also needed to know what imu is the bodyImu
   {
     std::ifstream ifs(sessDataPath / kVrsSourceInfo);
@@ -337,7 +382,24 @@ void SessionData::load(
             << showTimeStamps(inertialPoses) << std::endl;
 
   // load tracking observations
-  trackingObservations = PointObservationReader::read(sessDataPath / kPointObservations);
+  trackingObservationKinds.clear();
+  tiePointIds.clear();
+  if (rawObs != nullptr && rawObs->enabled()) {
+    std::unordered_set<int64_t> rigTimestampsUs;
+    for (const auto& pose : inertialPoses) {
+      rigTimestampsUs.insert(pose.timestamp_us);
+    }
+    auto raw = readRawObservationLog(
+        *rawObs,
+        rawObservationCameras(
+            sessDataPath / kFactoryCalibration, slamInfo.cameraSerialNumbers, rawObs->idealFocal),
+        rigTimestampsUs);
+    trackingObservations = std::move(raw.observations);
+    trackingObservationKinds = std::move(raw.kinds);
+    tiePointIds = std::move(raw.tiePointIds);
+  } else {
+    trackingObservations = PointObservationReader::read(sessDataPath / kPointObservations);
+  }
   if (trackingObservations.empty()) {
     throw std::runtime_error("unable to load tracking observations");
   }
